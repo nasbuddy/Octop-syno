@@ -37,6 +37,8 @@ description: 群晖 NAS 共用连接检查、授权与结果验证流程，以�
 
 | 需求 | 检索关键词 / 常见配方 |
 | --- | --- |
+| 笔记管理 | `notes` / `notes.notebooks`、`notes.list`、`notes.get`、`notes.create`、`notes.update` |
+| 日历日程 | `calendar` / `calendar.list`、`calendar.events`、`calendar.get`、`calendar.create`、`calendar.update` |
 | 系统巡检 | `system` / `system.info`、`system.utilization` |
 | 存储与硬盘 | `storage` / `storage.volumes`、`storage.info`、`storage.smart` |
 | 文件与共享目录 | `files` / `files.shares`、`files.list`、`files.stat` |

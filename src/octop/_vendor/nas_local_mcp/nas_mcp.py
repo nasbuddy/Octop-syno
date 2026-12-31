@@ -25,7 +25,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP as MCPServer
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from . import notes, packages
+from . import calendar, notes, packages
 from .operations import OPERATIONS
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, field_validator, model_validator
 
@@ -627,7 +627,11 @@ async def nas_operate(name: str, params: dict[str, JsonValue] | None = None, exe
     async with DSM(config) as dsm:
         if name in notes.WRITES:
             return output(await notes.operate(dsm, name, params, execute), config)
-        if name in packages.OPERATIONS:
+        if name in calendar.WRITES:
+            return output(await calendar.operate(dsm, name, params, execute), config)
+        if name in calendar.READS:
+            call = calendar.prepare_read(op, params)
+        elif name in packages.OPERATIONS:
             try:
                 call = packages.prepare(name, op, params)
             except packages.PackageError as error:

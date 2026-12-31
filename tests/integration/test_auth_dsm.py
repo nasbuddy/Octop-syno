@@ -386,6 +386,318 @@ async def test_native_note_create_preview_and_verified_save_use_the_dsm_session(
     nas_mcp.CACHE.clear()
 
 
+async def test_native_note_update_verifies_save_and_guards_version_conflict(dsm_env, monkeypatch):
+    import json
+    from urllib.parse import parse_qs
+
+    import httpx
+
+    from octop._vendor.nas_local_mcp import nas_mcp
+    from octop.infra.connectors import synology
+    from octop.infra.connectors.service import ConnectorService
+
+    client, server, auth, _ = dsm_env
+    await client.patch("/api/auth/me", headers=auth, json={"locale": "zh"})
+    me = (await client.get("/api/auth/me", headers=auth)).json()
+    note: dict[str, Any] = {
+        "object_id": "note-42",
+        "parent_id": "book-1",
+        "title": "旧标题",
+        "content": "<p>旧正文</p>",
+        "brief": "旧正文",
+        "ver": "v1",
+        "attachment": {"a1": {"name": "doc.pdf"}},
+        "tag": ["t1"],
+    }
+    calls: list[str] = []
+
+    def request(req: httpx.Request) -> httpx.Response:
+        fields = {key: values[0] for key, values in parse_qs(req.content.decode()).items()}
+        method = fields["method"]
+        if fields["api"] == "SYNO.API.Info":
+            data: Any = {
+                "SYNO.NoteStation.Note": {"path": "entry.cgi", "minVersion": 1, "maxVersion": 3}
+            }
+        else:
+            assert fields["_sid"] == "alice-session"
+            calls.append(method)
+            if method == "set":
+                assert json.loads(fields["ver"]) == note["ver"]
+                assert json.loads(fields["check_conflict"]) is True
+                if "title" in fields:
+                    note["title"] = json.loads(fields["title"])
+                if "content" in fields:
+                    note["content"] = json.loads(fields["content"])
+                if "brief" in fields:
+                    note["brief"] = json.loads(fields["brief"])
+                if "tag" in fields:
+                    note["tag"] = json.loads(fields["tag"])[0]
+                note["ver"] = "v2"
+            data = note.copy()
+        return httpx.Response(200, json={"success": True, "data": data})
+
+    nas_mcp.CACHE.clear()
+    monkeypatch.setattr(synology, "_NativeTransport", lambda _context: httpx.MockTransport(request))
+    connector = server.services.repos.connector_repo.list_by_user(me["id"])[0]
+    service = ConnectorService(
+        repo=server.services.repos.connector_repo,
+        secret_repo=server.services.secret_repo,
+        settings_repo=server.services.settings_repo,
+        config=server.services.config,
+    )
+    token = service.decrypt(connector.instance_id)["internal_token"]
+    endpoint = f"/api/internal/mcp/synology-nas/{connector.instance_id}?token={token}"
+
+    async def call(params: dict[str, Any], execute: bool = False) -> dict[str, Any]:
+        response = await client.post(
+            endpoint,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "nas_operate",
+                    "arguments": {"name": "notes.update", "params": params, "execute": execute},
+                },
+            },
+        )
+        assert response.status_code == 200
+        result = response.json()["result"]
+        assert not result["isError"]
+        return json.loads(result["content"][0]["text"])
+
+    stale = await call({"object_id": "note-42", "ver": "v0", "title": "冲突"}, execute=True)
+    assert stale["status"] == "conflict" and stale["current_ver"] == "v1"
+    assert calls == ["get"]
+
+    calls.clear()
+    preview = await call(
+        {
+            "object_id": "note-42",
+            "ver": "v1",
+            "title": "新标题",
+            "content": "<p>更新正文</p>",
+            "tag_ids": ["t1", "t2"],
+        },
+        execute=False,
+    )
+    assert preview["status"] == "preview" and calls == ["get"]
+
+    calls.clear()
+    saved = await call(
+        {
+            "object_id": "note-42",
+            "ver": "v1",
+            "title": "新标题",
+            "content": "<p>更新正文</p>",
+            "tag_ids": ["t1", "t2"],
+        },
+        execute=True,
+    )
+    assert saved["verified"] is True
+    assert saved["note"]["title"] == "新标题"
+    assert saved["note"]["content"] == "<p>更新正文</p>"
+    assert saved["note"]["tag"] == ["t1", "t2"]
+    assert saved["note"]["attachment"] == {"a1": {"name": "doc.pdf"}}
+    assert calls == ["get", "set", "get"]
+    nas_mcp.CACHE.clear()
+
+
+async def test_native_calendar_read_create_update_and_conflict(dsm_env, monkeypatch):
+    import json
+    from urllib.parse import parse_qs
+
+    import httpx
+
+    from octop._vendor.nas_local_mcp import nas_mcp
+    from octop.infra.connectors import synology
+    from octop.infra.connectors.service import ConnectorService
+
+    client, server, auth, _ = dsm_env
+    await client.patch("/api/auth/me", headers=auth, json={"locale": "zh"})
+    me = (await client.get("/api/auth/me", headers=auth)).json()
+    events: dict[int, dict[str, Any]] = {}
+    calls: list[tuple[str, str]] = []
+
+    def request(req: httpx.Request) -> httpx.Response:
+        fields = {key: values[0] for key, values in parse_qs(req.content.decode()).items()}
+        api = fields["api"]
+        method = fields["method"]
+        if api == "SYNO.API.Info":
+            data: Any = {
+                "SYNO.Cal.Cal": {"path": "entry.cgi", "minVersion": 1, "maxVersion": 2},
+                "SYNO.Cal.Event": {"path": "entry.cgi", "minVersion": 1, "maxVersion": 5},
+                "SYNO.Cal.Setting": {"path": "entry.cgi", "minVersion": 1, "maxVersion": 2},
+                "SYNO.Cal.Timezone": {"path": "entry.cgi", "minVersion": 1, "maxVersion": 1},
+            }
+            return httpx.Response(200, json={"success": True, "data": data})
+        assert fields["_sid"] == "alice-session"
+        calls.append((api, method))
+        if api == "SYNO.Cal.Cal" and method == "list":
+            assert fields["is_evt"] == "true"
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {"list": [{"cal_id": "/alice/home/", "cal_displayname": "我的日历"}]},
+                },
+            )
+        if api == "SYNO.Cal.Event" and method == "create":
+            assert fields["version"] == "5"
+            evt_id = 101
+            events[evt_id] = {
+                "evt_id": evt_id,
+                "dav_etag": "etag-1",
+                "cal_id": json.loads(fields["cal_id"]),
+                "original_cal_id": json.loads(fields["original_cal_id"]),
+                "summary": json.loads(fields["summary"]),
+                "description": json.loads(fields["description"]),
+                "color": json.loads(fields["color"]),
+                "is_all_day": json.loads(fields["is_all_day"]),
+                "tz_id": json.loads(fields["tz_id"]),
+                "dtstart": json.loads(fields["dtstart"]),
+                "dtend": json.loads(fields["dtend"]),
+                "is_repeat_evt": json.loads(fields["is_repeat_evt"]),
+                "participant": json.loads(fields["participant"]),
+                "notify_setting": json.loads(fields["notify_setting"]),
+                "location_info": json.loads(fields["location_info"]),
+            }
+            return httpx.Response(200, json={"success": True, "data": {"evt_id": evt_id}})
+        if api == "SYNO.Cal.Event" and method == "get":
+            evt_id = json.loads(fields["evt_id"])
+            return httpx.Response(200, json={"success": True, "data": events[evt_id].copy()})
+        if api == "SYNO.Cal.Event" and method == "set":
+            assert fields["version"] == "5"
+            evt_id = json.loads(fields["evt_id"])
+            stored = events[evt_id]
+            assert json.loads(fields["dav_etag"]) == stored["dav_etag"]
+            for key in (
+                "cal_id",
+                "original_cal_id",
+                "summary",
+                "description",
+                "color",
+                "is_all_day",
+                "tz_id",
+                "dtstart",
+                "dtend",
+                "is_repeat_evt",
+                "participant",
+                "notify_setting",
+                "location_info",
+            ):
+                if key in fields:
+                    stored[key] = json.loads(fields[key])
+            stored["dav_etag"] = "etag-2"
+            return httpx.Response(200, json={"success": True, "data": {"evt_id": evt_id}})
+        return httpx.Response(200, json={"success": False, "error": {"code": 103}})
+
+    nas_mcp.CACHE.clear()
+    monkeypatch.setattr(synology, "_NativeTransport", lambda _context: httpx.MockTransport(request))
+    connector = server.services.repos.connector_repo.list_by_user(me["id"])[0]
+    service = ConnectorService(
+        repo=server.services.repos.connector_repo,
+        secret_repo=server.services.secret_repo,
+        settings_repo=server.services.settings_repo,
+        config=server.services.config,
+    )
+    token = service.decrypt(connector.instance_id)["internal_token"]
+    endpoint = f"/api/internal/mcp/synology-nas/{connector.instance_id}?token={token}"
+
+    async def call(
+        name: str, params: dict[str, Any] | None = None, execute: bool = False
+    ) -> dict[str, Any]:
+        response = await client.post(
+            endpoint,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "nas_operate",
+                    "arguments": {"name": name, "params": params or {}, "execute": execute},
+                },
+            },
+        )
+        assert response.status_code == 200
+        result = response.json()["result"]
+        assert not result["isError"]
+        assert "alice-session" not in json.dumps(result)
+        return json.loads(result["content"][0]["text"])
+
+    listed = await call("calendar.list")
+    assert listed["data"]["list"][0]["cal_id"] == "/alice/home/"
+
+    bad = await call(
+        "calendar.create",
+        {
+            "cal_id": "/alice/home/",
+            "summary": "缺时区",
+            "dtstart": 1735689600,
+            "dtend": 1735693200,
+        },
+        execute=True,
+    )
+    assert bad["status"] == "invalid"
+
+    create_params = {
+        "cal_id": "/alice/home/",
+        "summary": "项目评审",
+        "description": "讨论 Q1 路线图",
+        "dtstart": 1735689600,
+        "dtend": 1735693200,
+        "tz_id": "Asia/Shanghai",
+        "location": "会议室 A",
+        "notify_setting": [{"type": "popup", "before": 15}],
+    }
+    calls.clear()
+    preview = await call("calendar.create", create_params, execute=False)
+    assert preview["status"] == "preview" and not calls
+
+    created = await call("calendar.create", create_params, execute=True)
+    assert created["verified"] is True
+    assert created["evt_id"] == 101
+    assert created["event"]["summary"] == "项目评审"
+    assert created["event"]["location_info"]["name"] == "会议室 A"
+    assert calls == [("SYNO.Cal.Event", "create"), ("SYNO.Cal.Event", "get")]
+
+    calls.clear()
+    conflict = await call(
+        "calendar.update",
+        {"evt_id": 101, "dav_etag": "wrong-etag", "summary": "冲突修改"},
+        execute=True,
+    )
+    assert conflict["status"] == "conflict" and conflict["current_dav_etag"] == "etag-1"
+    assert calls == [("SYNO.Cal.Event", "get")]
+
+    calls.clear()
+    update_preview = await call(
+        "calendar.update",
+        {"evt_id": 101, "dav_etag": "etag-1", "summary": "项目终审", "dtend": 1735696800},
+        execute=False,
+    )
+    assert update_preview["status"] == "preview" and calls == [("SYNO.Cal.Event", "get")]
+
+    calls.clear()
+    updated = await call(
+        "calendar.update",
+        {"evt_id": 101, "dav_etag": "etag-1", "summary": "项目终审", "dtend": 1735696800},
+        execute=True,
+    )
+    assert updated["verified"] is True
+    assert updated["event"]["summary"] == "项目终审"
+    assert updated["event"]["dtend"] == 1735696800
+    assert updated["event"]["description"] == "讨论 Q1 路线图"
+    assert updated["event"]["notify_setting"] == [{"type": "popup", "before": 15}]
+    assert updated["event"]["location_info"]["name"] == "会议室 A"
+    assert calls == [
+        ("SYNO.Cal.Event", "get"),
+        ("SYNO.Cal.Event", "set"),
+        ("SYNO.Cal.Event", "get"),
+    ]
+    nas_mcp.CACHE.clear()
+
+
 async def test_dsm_nas_defaults_are_separate_for_each_user(dsm_env):
     client, server, auth, _ = dsm_env
     me = (await client.get("/api/auth/me", headers=auth)).json()

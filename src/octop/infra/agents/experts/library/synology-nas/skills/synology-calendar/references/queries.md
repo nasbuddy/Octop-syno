@@ -1,34 +1,20 @@
-# Calendar 查询结构
+# Calendar 接口参考
 
-以下结构来自本项目配套 `my-nas` 客户端的 `lib/api/calendar_api.dart`，只作查询起点，不代表在当前 NAS 已实机验收。先核对 `nas_apis` / `nas_describe` 返回的版本；未注册或版本不匹配就停止，不试探其他方法。
+常规日历查询、新增与修改优先使用 `nas_operate` 提供的 `calendar.*` 配方（`calendar.list`、`calendar.todo_lists`、`calendar.events`、`calendar.get`、`calendar.settings`、`calendar.timezones`、`calendar.create`、`calendar.update`）。
 
-Calendar 的这些接口将包括字符串在内的参数值按 JSON 序列化，因此 `request.encoding` 使用 `json`，`params` 保持自然 JSON，不提前双重编码。
+以下列出对应的底层 `SYNO.Cal.*` 结构以及尚未封装为配方的日历待办查询结构，供核对版本或在需要调用 `nas_request` 时参考。Calendar 接口将包括字符串在内的参数按 JSON 序列化，因此 `request.encoding` 使用 `json`，`params` 保持自然 JSON。
 
-| 目标 | API | method / version | params |
+| 目标 | 配方 / API | method / version | params |
 | --- | --- | --- | --- |
-| 日历列表 | `SYNO.Cal.Cal` | `list` / 2 | `{"is_todo": false, "is_evt": true}` |
-| 待办列表目录 | `SYNO.Cal.Cal` | `list` / 2 | `{"is_todo": true, "is_evt": false}` |
-| 范围内日程 | `SYNO.Cal.Event` | `list` / 1 | `{"cal_id_list": [实际日历ID], "start": 起始Unix秒, "end": 结束Unix秒, "list_repeat": true}` |
-| 事件详情 | `SYNO.Cal.Event` | `get` / 1 | `{"evt_id": 实际事件ID}` |
-| 未完成待办 | `SYNO.Cal.Todo` | `list` / 1 | `{"cal_id_list": [实际待办日历ID], "list_repeat": false, "filter_due": 3, "filter_complete": 2}` |
-| 待办详情 | `SYNO.Cal.Todo` | `get` / 1 | `{"evt_id": 实际待办ID}` |
-| Calendar 用户设置 | `SYNO.Cal.Setting` | `get` / 2 | `{}` |
+| 日历列表 | `calendar.list` (`SYNO.Cal.Cal`) | `list` / 2 | `{"is_todo": false, "is_evt": true}` |
+| 待办列表目录 | `calendar.todo_lists` (`SYNO.Cal.Cal`) | `list` / 2 | `{"is_todo": true, "is_evt": false}` |
+| 范围内日程 | `calendar.events` (`SYNO.Cal.Event`) | `list` / 1 | `{"cal_id_list": [实际日历ID], "start": 起始Unix秒, "end": 结束Unix秒, "list_repeat": true}` |
+| 事件详情 | `calendar.get` (`SYNO.Cal.Event`) | `get` / 1 | `{"evt_id": 实际事件ID}` |
+| 新增事件 | `calendar.create` (`SYNO.Cal.Event`) | `create` / 5 | `{"cal_id": 日历ID, "original_cal_id": 日历ID, "summary": 标题, "is_all_day": false, "tz_id": "Asia/Shanghai", "dtstart": 起始Unix秒, "dtend": 结束Unix秒, ...}` |
+| 修改事件 | `calendar.update` (`SYNO.Cal.Event`) | `set` / 5 | `{"evt_id": 事件ID, "dav_etag": 并发标记, ...合并后的完整事件字段}` |
+| Calendar 用户设置 | `calendar.settings` (`SYNO.Cal.Setting`) | `get` / 2 | `{}` |
+| 可用时区 | `calendar.timezones` (`SYNO.Cal.Timezone`) | `list` / 1 | `{}` |
+| 未完成待办（需 `nas_request`） | `SYNO.Cal.Todo` | `list` / 1 | `{"cal_id_list": [实际待办日历ID], "list_repeat": false, "filter_due": 3, "filter_complete": 2}` |
+| 待办详情（需 `nas_request`） | `SYNO.Cal.Todo` | `get` / 1 | `{"evt_id": 实际待办ID}` |
 
-例如日历列表的工具参数：
-
-```json
-{
-  "request": {
-    "api": "SYNO.Cal.Cal",
-    "method": "list",
-    "version": 2,
-    "encoding": "json",
-    "params": {"is_todo": false, "is_evt": true}
-  },
-  "execute": false
-}
-```
-
-返回预览后，在当前账号、版本和查询范围确认无误且连接器写开关开启时，同一请求改为 `execute=true` 才会查询。查询授权不构成新增日程的授权。列表可能按日历 ID 分组，保留分组来源；已有客户端通过 `list_repeat=true` 请求重复事件，仍应检查实际返回范围和实例标识。
-
-此参考不定义写入格式。Calendar 新版事件的时间、重复、附件和并发校验与旧版不同，写入必须另行核实当前版本，不能从查询字段推断。
+调用未封装的 `SYNO.Cal.Todo` 时，先通过 `nas_apis` / `nas_describe` 核对版本；`nas_request` 默认只预览，确认后以 `execute=true` 执行。

@@ -442,7 +442,7 @@ add(
 )
 add(
     "notes.create", "SYNO.NoteStation.Note", "create", "synology.notes.create",
-    version=3, write=True, required=("parent_id", "title"), optional=("content", "brief"),
+    version=3, write=True, required=("parent_id", "title"), optional=("content", "brief", "tag_ids"),
 )
 add(
     "notes.update", "SYNO.NoteStation.Note", "set", "synology.notes.update",
@@ -455,6 +455,48 @@ add(
 add(
     "notes.restore", "SYNO.NoteStation.Note", "restore", "synology.notes.restore",
     version=3, write=True, required=("object_id", "ver"),
+)
+add(
+    "calendar.list", "SYNO.Cal.Cal", "list", "synology.calendar.list",
+    version=2, defaults={"is_todo": False, "is_evt": True},
+)
+add(
+    "calendar.todo_lists", "SYNO.Cal.Cal", "list", "synology.calendar.todo_lists",
+    version=2, defaults={"is_todo": True, "is_evt": False},
+)
+add(
+    "calendar.events", "SYNO.Cal.Event", "list", "synology.calendar.events",
+    version=1, required=("cal_id_list", "start", "end"), defaults={"list_repeat": True},
+)
+add(
+    "calendar.get", "SYNO.Cal.Event", "get", "synology.calendar.get",
+    version=1, required=("evt_id",),
+)
+add(
+    "calendar.settings", "SYNO.Cal.Setting", "get", "synology.calendar.settings",
+    version=2,
+)
+add(
+    "calendar.timezones", "SYNO.Cal.Timezone", "list", "synology.calendar.timezones",
+    version=1,
+)
+add(
+    "calendar.create", "SYNO.Cal.Event", "create", "synology.calendar.create",
+    version=5, write=True, required=("cal_id", "summary", "dtstart", "dtend"),
+    optional=(
+        "is_all_day", "tz_id", "description", "location", "location_info",
+        "color", "notify_setting", "participant", "is_repeat_evt", "repeat_setting",
+        "original_cal_id",
+    ),
+)
+add(
+    "calendar.update", "SYNO.Cal.Event", "set", "synology.calendar.update",
+    version=5, write=True, required=("evt_id", "dav_etag"),
+    optional=(
+        "cal_id", "summary", "description", "dtstart", "dtend", "is_all_day",
+        "tz_id", "color", "location", "location_info", "notify_setting",
+        "participant", "is_repeat_evt", "repeat_setting",
+    ),
 )
 add(
     "audio.search",

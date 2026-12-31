@@ -34,6 +34,25 @@
       "write_unconfirmed": "The write result is unconfirmed. Query the returned note ID first; if creation returned no ID, search the target notebook and title before creating or retrying.",
       "request_failed": "Note Station could not be read or validated. No write was submitted. Check the DSM session, application permissions and API version."
     },
+    "calendar": {
+      "list": "List accessible Synology Calendar calendars",
+      "todo_lists": "List Synology Calendar task/todo lists",
+      "events": "List calendar events within a Unix timestamp range",
+      "get": "Read a single calendar event detail including its concurrency token",
+      "settings": "Read Synology Calendar user settings",
+      "timezones": "List supported Synology Calendar timezones",
+      "create": "Create a calendar event (API v5) and verify by reading it back",
+      "update": "Update a calendar event using its dav_etag while preserving untouched fields",
+      "preview": "Preview only; nothing was written. Verify the calendar, time, timezone and details before executing the same parameters.",
+      "verified": "Read-back confirms the calendar event matches this request.",
+      "invalid": "Invalid calendar parameters: verify cal_id, summary, positive integer Unix timestamps (dtend > dtstart for timed events), tz_id for timed events, and valid dav_etag/changed fields on update.",
+      "writes_disabled": "Writes are disabled for this connector. No calendar event was changed.",
+      "unreadable": "Event details with a concurrency token could not be read or verified. If an event ID was returned, query it before creating another event.",
+      "conflict": "The event changed concurrently (dav_etag mismatch). No edit was submitted. Read the latest event detail and review changes instead of blindly overwriting.",
+      "mismatch": "Read-back differs from the expected event fields. Review the returned event and mismatched fields before retrying.",
+      "write_unconfirmed": "The calendar write result is unconfirmed. Query the returned event ID or search the target date range before retrying.",
+      "request_failed": "Synology Calendar could not be read or validated. No write was submitted. Check the DSM session, application permissions and API v5 availability."
+    },
     "tools": {
       "nas_status": "Check the current DSM account, session and a real read-only request; API discovery alone does not establish authentication.",
       "nas_apis": "Search APIs, paths and versions registered on this NAS. Discovery is metadata, not method verification.",

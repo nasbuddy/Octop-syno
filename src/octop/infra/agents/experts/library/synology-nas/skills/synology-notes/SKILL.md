@@ -24,7 +24,7 @@ metadata:
 
 | 需求 | 配方与参数 |
 | --- | --- |
-| 新建笔记 | `notes.create`：`parent_id`、`title`，可选 `content`、`brief` |
+| 新建笔记 | `notes.create`：`parent_id`、`title`，可选 `content`、`brief`、`tag_ids` |
 | 编辑正文、改名、设置标签 | `notes.update`：`object_id`、`ver`，至少指定 `title`、`content`、`brief`、`tag_ids` 之一 |
 | 查询回收站 | `notes.recycled`：支持 `offset`、`limit` 分页 |
 | 移入回收站 | `notes.trash`：`object_id`、`ver`，仅回收，不永久删除 |

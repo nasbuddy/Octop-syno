@@ -404,7 +404,11 @@ export default function AvatarDropdown({
       </button>
 
       {!DSM_NATIVE && (
-        <button type="button" className={styles.menuItem} onClick={openSecurity}>
+        <button
+          type="button"
+          className={styles.menuItem}
+          onClick={openSecurity}
+        >
           <ShieldCheck size={16} strokeWidth={1.8} />
           <span>{t("account.security")}</span>
         </button>

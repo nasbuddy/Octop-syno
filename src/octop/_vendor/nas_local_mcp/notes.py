@@ -123,6 +123,8 @@ async def operate(dsm, name, params, execute):
             }
             if "brief" in params or "content" in params:
                 expected["brief"] = params.get("brief", _Brief(params.get("content", "")).text())
+            if "tag_ids" in params:
+                expected["tag"] = params["tag_ids"]
             create = call(
                 "create",
                 {
@@ -214,7 +216,12 @@ async def operate(dsm, name, params, execute):
             if "tag_ids" in params:
                 expected["tag"] = params["tag_ids"]
             # Empty creation needs only the create call and its read-back.
-            needs_write = not created or bool(params.get("content")) or "brief" in params
+            needs_write = (
+                not created
+                or bool(params.get("content"))
+                or "brief" in params
+                or "tag_ids" in params
+            )
         else:
             expected = {"recycle": name == "notes.trash"}
             values = {"object_id": [object_id]}

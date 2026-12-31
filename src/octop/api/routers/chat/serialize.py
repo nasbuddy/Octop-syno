@@ -34,8 +34,7 @@ from octop.infra.gateway.process.message_keys import (
     parse_checkpoint_ts_ms,
     parse_client_pending_id,
 )
-from octop.infra.history.projection import protect_pending_ids
-from octop.infra.history.projection import _repair_surrogates
+from octop.infra.history.projection import _repair_surrogates, protect_pending_ids
 from octop.infra.utils.llm_text import strip_thinking as _strip_thinking
 from octop.infra.utils.locale import normalize_locale
 
