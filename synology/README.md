@@ -76,7 +76,7 @@ bash synology/build-spk.sh aarch64
 
 当前构建版本为 `1.0.3-0013 Beta`，产物为 `dist/Octop-synology-x86_64-1.0.3-0013.spk` 和 `dist/Octop-synology-aarch64-1.0.3-0013.spk`，均附 `.sha256` 文件。运行库清单记录在包内 `runtime-compatibility.json`。
 
-DSM 的 `version` 各段只能包含数字，因此构建将源码版本中的 `aN`、`bN`、`rcN` 后缀移除，并用 `beta="yes"` 标记预发布。源码版本仍保留在包描述中，Python wheel 版本保持原样。`SPK_BUILD` 是脚本内的包修订号，每次发布都必须递增，包括 beta、rc 和正式版；例如下一包至少为 `1.0.3-0014`，未来 `1.0.3` 正式版必须使用比此前所有测试包更大的修订号，不能继续使用 `0013` 或更早修订号。参见 [DSM 版本字段](https://help.synology.com/developer-guide/synology_package/INFO_necessary_fields.html)与 [beta 标记](https://help.synology.com/developer-guide/synology_package/INFO_optional_fields.html)。
+DSM 的 `version` 各段只能包含数字，因此构建将源码版本中的 `aN`、`bN`、`rcN` 后缀移除，并用 `beta="yes"` 标记预发布。Python wheel 版本保持原样。`SPK_BUILD` 是脚本内的包修订号，每次发布都必须递增，包括 beta、rc 和正式版；例如下一包至少为 `1.0.3-0014`，未来 `1.0.3` 正式版必须使用比此前所有测试包更大的修订号，不能继续使用 `0013` 或更早修订号。参见 [DSM 版本字段](https://help.synology.com/developer-guide/synology_package/INFO_necessary_fields.html)与 [beta 标记](https://help.synology.com/developer-guide/synology_package/INFO_optional_fields.html)。
 
 Beta 包同时提供 `report_url`，供 spkrepo v0.9.0 正确识别测试版。使用该版本套件源发布时，测试构建保持未激活，通过源站网页提供手动下载；[该服务不会向 DSM 7 订阅返回 Beta 包](https://github.com/SynoCommunity/spkrepo/blob/02d47df2a622ee92b112e2576f77d20e190e3f12/spkrepo/views/nas.py#L357-L361)。正式版生成时不写入 `report_url`。
 

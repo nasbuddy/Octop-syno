@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -70,11 +71,27 @@ def patch_elf(path: Path, root: Path, elf_machine: int, interpreter: str) -> boo
     return True
 
 
+def _open_debian_pool(directory: str, source: str, filename: str):
+    bases = (
+        f"https://deb.debian.org/debian/pool/main/{directory}/{source}/",
+        f"https://security.debian.org/debian-security/pool/updates/main/{directory}/{source}/",
+    )
+    last_error: Exception | None = None
+    for base in bases:
+        try:
+            return urllib.request.urlopen(base + filename, timeout=120)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            last_error = exc
+    assert last_error is not None
+    raise last_error
+
+
 def bundle_sources(licenses: Path, cache: Path, source: str, version: str) -> None:
     directory = source[:4] if source.startswith("lib") else source[0]
-    base = f"https://deb.debian.org/debian/pool/main/{directory}/{source}/"
     description = f"{source}_{version.split(':')[-1]}.dsc"
-    with urllib.request.urlopen(base + description, timeout=120) as response:
+    with _open_debian_pool(directory, source, description) as response:
         dsc = response.read().decode()
     (licenses / description).write_text(dsc)
     cache.mkdir(parents=True, exist_ok=True)
@@ -84,7 +101,7 @@ def bundle_sources(licenses: Path, cache: Path, source: str, version: str) -> No
             candidate = cached if cached.is_file() else Path(temporary) / name
             if candidate != cached:
                 with (
-                    urllib.request.urlopen(base + name, timeout=120) as response,
+                    _open_debian_pool(directory, source, name) as response,
                     candidate.open("wb") as output,
                 ):
                     shutil.copyfileobj(response, output)

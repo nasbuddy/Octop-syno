@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from octop.api.deps import current_user, get_server, require_permission
+from octop.infra.agents.providers import official
 from octop.infra.agents.providers.codex_apply import (
     CODEX_PROVIDER_NAME,
     apply_codex_credentials,
@@ -294,6 +295,38 @@ async def list_provider_presets(
     return load_provider_presets()
 
 
+@router.get("/official/quota", summary="Read the shared NAS AI token balance")
+async def official_quota(
+    _: Any = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> official.OfficialQuota:
+    return await official.gateway_request(
+        server.services.secret_repo, "quota", official.OfficialQuota
+    )
+
+
+@router.post("/official/reward", summary="Request a server-verified reward video ticket")
+async def official_reward(
+    body: official.RewardRequest,
+    _: Any = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> official.RewardTicket:
+    return await official.gateway_request(
+        server.services.secret_repo, "reward", official.RewardTicket, body
+    )
+
+
+@router.post("/official/reward/status", summary="Check a reward ticket for this NAS")
+async def official_reward_status(
+    body: official.RewardTicket,
+    _: Any = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> official.RewardStatus:
+    return await official.gateway_request(
+        server.services.secret_repo, "reward/status", official.RewardStatus, body
+    )
+
+
 @router.get("/resolved")
 async def list_resolved_models(
     user: Any = Depends(current_user),
@@ -372,6 +405,8 @@ async def admin_create_provider(
 ) -> dict[str, Any]:
     import json as _json
 
+    if official.enabled() and body.name.strip() == official.PROVIDER:
+        raise OctopError(ErrorCode.SLASH_BAD_ARGS, "Reserved provider name")
     models = (
         _sync_model_visibility(server, body.name, body.models) if body.models is not None else None
     )

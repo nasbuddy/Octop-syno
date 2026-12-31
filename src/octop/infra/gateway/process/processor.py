@@ -23,6 +23,7 @@ from octop_harness.teams.processor import ReplyEvent
 from octop_harness.teams.util import PeerCall, PeerSession
 
 from octop.i18n.domains.stream import format_stream_error
+from octop.infra.agents.providers import official
 from octop.infra.agents.providers.reasoning import reasoning_request_parameters
 from octop.infra.agents.settings.profile import parse_config_json
 from octop.infra.agents.teams import is_team_agent
@@ -1633,13 +1634,18 @@ class GlobalProcessor:
             media_backend=media_backend,
             locale=locale,
         )
-        model_route = self._resolve_harness_model_route(
-            agent_id,
-            thread_id,
-            meta,
-            user_id=user_id,
-            needs_multimodal=content_blocks_need_vision(content),
-        )
+        is_official = official.enabled() and meta.get("model") == official.MODEL_REF
+        if is_official:
+            # A private AUTO route must never fail over to the NAS gateway (or vice versa).
+            model_route = _ResolvedModelRoute(official.MODEL_REF, automatic=False)
+        else:
+            model_route = self._resolve_harness_model_route(
+                agent_id,
+                thread_id,
+                meta,
+                user_id=user_id,
+                needs_multimodal=content_blocks_need_vision(content),
+            )
         model_ref = model_route.model_ref
         reasoning_overrides = self._resolve_reasoning_overrides(
             user_id=user_id,
@@ -1709,6 +1715,8 @@ class GlobalProcessor:
             reasoning_overrides=reasoning_overrides,
             message_id=client_message_id if isinstance(client_message_id, str) else None,
         )
+        if is_official:
+            request.setdefault("configurable", {})[official.TURN_FLAG] = True
         self.teams.stamp_host_runtime(request, agent_id)
         self._attach_turn_knowledge_config(
             request,

@@ -19,6 +19,7 @@ from octop_gateway.models import (
 from octop.api.common.agent import require_agent_row
 from octop.api.common.validators import validate_chat_mcp_servers, validate_chat_skills
 from octop.api.routers.chat.models import ChatTurnBody
+from octop.infra.agents.providers import official
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.gateway.media.attachment_hints import (
     inbound_attachments_from_parts,
@@ -287,8 +288,12 @@ async def prepare_dashboard_turn(
         session_key=turn.session_key,
     )
     model_ref = (turn.default_model or "").strip() or None
+    is_official = official.enabled() and model_ref == official.MODEL_REF
+    if is_official and server.services.provider_repo.get_by_name(official.PROVIDER) is not None:
+        raise OctopError(ErrorCode.SLASH_BAD_ARGS, "Conflicting NAS model provider")
     if (
         model_ref is not None
+        and not is_official
         and not server.app_runtime.agent_registry.providers.is_model_ref_usable(model_ref)
     ):
         raise OctopError(
@@ -301,7 +306,9 @@ async def prepare_dashboard_turn(
     ):
         raise OctopError(ErrorCode.RESOURCE_NOT_ALLOWED, "resource is not visible to this user")
     composer_updates: dict[str, Any] = {}
-    if model_ref is not None:
+    # The history chip records this turn. Never make the cloud choice sticky
+    # for other clients, private chat, or scheduled work on the same thread.
+    if model_ref is not None and not is_official:
         composer_updates["model_ref"] = model_ref
     if turn.reasoning_mode is not None:
         composer_updates["reasoning_mode"] = turn.reasoning_mode

@@ -26,7 +26,12 @@ from octop.i18n.domains.agents import (
 )
 from octop.infra.agents.memory.backend import memory_backend_from_agent_config
 from octop.infra.agents.memory.slim import MemorySlimCoordinator
-from octop.infra.agents.providers import HostModelFactory, ProviderStore, sync_providers_to_harness
+from octop.infra.agents.providers import (
+    HostModelFactory,
+    ProviderStore,
+    official,
+    sync_providers_to_harness,
+)
 from octop.infra.agents.providers.health import ModelHealthRegistry
 from octop.infra.agents.security import SecuritySettingsStore, ToolGuardRulesStore
 from octop.infra.agents.security.hitl_session import (
@@ -619,7 +624,7 @@ class AgentManager:
         self._tool_guard_rules.ensure_seeded()
         providers = self._providers.build_harness_configs()
         self._harness_manager = HarnessAgentManager(
-            providers=providers,
+            providers=official.harness_providers(providers),
             langfuse=self._langfuse.harness_config(),
             team_processor=self._team_processor,
             file_logging=False,
@@ -2099,7 +2104,7 @@ class AgentManager:
         self._host_models.sync(providers)
         sync_providers_to_harness(
             self._harness_manager,
-            providers,
+            official.harness_providers(providers),
             shared_factory=self._harness_manager.shared_factory,
         )
         if self._harness_manager.shared_factory is None:
@@ -4026,6 +4031,7 @@ class AgentManager:
             harness_handles_mcp_tool_errors,
         )
         from octop.infra.agents.middleware.octop_ui_offload import OctopUiOffloadMiddleware
+        from octop.infra.agents.middleware.official import OfficialModelMiddleware
         from octop.infra.agents.middleware.reasoning import ReasoningRequestMiddleware
         from octop.infra.agents.middleware.thread_artifacts import ThreadArtifactsMiddleware
         from octop.infra.agents.middleware.token_quota import TokenQuotaMiddleware
@@ -4047,6 +4053,7 @@ class AgentManager:
                 policy_repo=self._repos.user_policy_repo,
                 usage_repo=self._repos.usage_repo,
             ),
+            *([OfficialModelMiddleware(self._repos.secret_repo)] if official.enabled() else []),
             ReasoningRequestMiddleware(),
             KnowledgeSearchHintMiddleware(),
             BrowserProfileMiddleware(),
