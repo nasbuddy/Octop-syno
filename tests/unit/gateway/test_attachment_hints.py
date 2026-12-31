@@ -694,3 +694,42 @@ async def test_generic_mime_keeps_legacy_fallback_when_bytes_are_unrecognized(
         block = await expand_workspace_image_ref(block, workspace=workspace)
     expected = mime or "image/png"
     assert block["image_url"]["url"] == f"data:{expected};base64,{base64.b64encode(data).decode()}"
+
+
+@pytest.mark.parametrize("pending_id", ["  682AB41E-0F1B-4D1B-A3F9-00B5DBDA599D  ", "x" * 128])
+def test_dashboard_idle_pending_id_keeps_exact_value_in_inbound(pending_id: str) -> None:
+    from octop.api.routers.chat.models import UserTurnWsFrame
+    from octop.api.routers.chat.turn import PreparedDashboardTurn, build_dashboard_inbound
+
+    turn = UserTurnWsFrame.model_validate(
+        {"type": "user_turn", "text": "question", "client_pending_id": pending_id}
+    ).to_turn_body()
+    inbound = build_dashboard_inbound(
+        agent_id="agent-1",
+        user_id=1,
+        prepared=PreparedDashboardTurn(
+            thread_id="t1",
+            session_key="sk",
+            mcp_servers=None,
+            skills=None,
+            model_ref=None,
+            inbound_content=[TextContent(text="question")],
+            composer_context=None,
+            inbound_attachments=[],
+        ),
+        turn=turn,
+        ws_connection_id="conn",
+    )
+    assert turn.client_pending_id == pending_id
+    assert inbound.metadata["client_pending_id"] == pending_id
+
+
+@pytest.mark.parametrize("value", [None, "", " \t ", True, 123, {}, [], "x" * 129])
+def test_dashboard_pending_id_invalid_shape_does_not_reject_message(value: object) -> None:
+    from octop.api.routers.chat.models import ChatTurnBody, UserTurnWsFrame
+
+    payload = {"type": "user_turn", "text": "question", "client_pending_id": value}
+    turn = UserTurnWsFrame.model_validate(payload).to_turn_body()
+    assert turn.text == "question"
+    assert turn.client_pending_id is None
+    assert ChatTurnBody.from_ws_payload(payload).client_pending_id is None

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
+
+from octop.infra.gateway.process.message_keys import parse_client_pending_id
+
+_ClientPendingId = Annotated[str | None, BeforeValidator(parse_client_pending_id)]
 
 # Decision types understood by langchain's HumanInTheLoopMiddleware.
 _DECISION_TYPES: frozenset[str] = frozenset({"approve", "edit", "reject", "respond"})
@@ -79,9 +83,9 @@ class ChatTurnBody(BaseModel):
         default=None,
         description="Send routing: auto (steer while busy), steer, or follow_up (idle-only).",
     )
-    client_pending_id: str | None = Field(
+    client_pending_id: _ClientPendingId = Field(
         default=None,
-        description="Client UUID for mid-turn steer correlation (required while busy).",
+        description="Optional client correlation id (at most 128 characters), retained in user history. Not a deduplication key.",
     )
     expected_turn_id: str | None = Field(
         default=None,
@@ -137,10 +141,7 @@ class ChatTurnBody(BaseModel):
             delivery=payload.get("delivery")
             if payload.get("delivery") in ("auto", "steer", "follow_up")
             else None,
-            client_pending_id=str(payload["client_pending_id"]).strip()
-            if isinstance(payload.get("client_pending_id"), str)
-            and str(payload["client_pending_id"]).strip()
-            else None,
+            client_pending_id=payload.get("client_pending_id"),
             expected_turn_id=str(payload["expected_turn_id"]).strip()
             if isinstance(payload.get("expected_turn_id"), str)
             and str(payload["expected_turn_id"]).strip()
@@ -168,7 +169,7 @@ class UserTurnWsFrame(BaseModel):
     messages: list[dict[str, Any]] | None = None
     target_agent_ids: list[str] | None = None
     delivery: Literal["auto", "steer", "follow_up"] | None = None
-    client_pending_id: str | None = None
+    client_pending_id: _ClientPendingId = None
     expected_turn_id: str | None = None
 
     def to_turn_body(self) -> ChatTurnBody:

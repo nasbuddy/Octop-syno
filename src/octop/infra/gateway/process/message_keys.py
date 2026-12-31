@@ -16,6 +16,7 @@ COMPOSER_CTX_KEY = "octop_composer_context"
 # A drained correction is still part of the preceding user turn.
 STEER_CONTINUATION_KEY = "octop_steer_continuation"
 INBOUND_ATTACHMENTS_KEY = "octop_inbound_attachments"
+CLIENT_PENDING_ID_KEY = "client_pending_id"
 # Who sent this user turn. Shared conversations render a different portrait per person.
 AUTHOR_USER_ID_KEY = "octop_author_user_id"
 # Must match octop_harness.messages.CHECKPOINT_TS_KEY (epoch-ms).
@@ -23,6 +24,11 @@ CHECKPOINT_TS_KEY = "checkpoint_ts"
 # Persisted on AIMessage.additional_kwargs when a stream fails mid-turn.
 STREAM_ERROR_FLAG = "octop_stream_error"
 STREAM_ERROR_CODE_KEY = "error_code"
+
+
+def parse_client_pending_id(raw: Any) -> str | None:
+    """Keep an optional bounded correlation value without normalizing its identity."""
+    return raw if isinstance(raw, str) and len(raw) <= 128 and raw.strip() else None
 
 
 def parse_checkpoint_ts_ms(raw: Any) -> int | None:

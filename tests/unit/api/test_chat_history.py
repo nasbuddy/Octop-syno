@@ -435,6 +435,61 @@ async def test_load_checkpoint_messages_paginates_with_aget_history() -> None:
     assert more2 is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["aget_history", "graph"])
+async def test_checkpoint_pending_id_is_not_confirmation(source: str) -> None:
+    original = HumanMessage(
+        content="question",
+        id="u1",
+        additional_kwargs={"client_pending_id": "unverified-B", "other": "kept"},
+    )
+    if source == "aget_history":
+        harness = SimpleNamespace(aget_history=AsyncMock(return_value=[original]))
+    else:
+        harness = SimpleNamespace(
+            graph=SimpleNamespace(
+                aget_state=AsyncMock(return_value=SimpleNamespace(values={"messages": [original]}))
+            )
+        )
+    messages, has_more = await _load_checkpoint_messages(harness, "thr", limit=10)
+    assert not has_more and len(messages) == 1
+    assert messages[0].content == "question" and messages[0].id == "u1"
+    assert messages[0].additional_kwargs == {"other": "kept"}
+    assert original.additional_kwargs["client_pending_id"] == "unverified-B"
+
+
+def test_isolated_sqlite_checkpoint_pending_id_is_not_confirmation(tmp_path: Path) -> None:
+    from langgraph.checkpoint.base import empty_checkpoint
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    path = tmp_path / "checkpoint.sqlite"
+    conn = sqlite3.connect(path, check_same_thread=False)
+    saver = SqliteSaver(conn)
+    checkpoint = empty_checkpoint()
+    checkpoint["channel_values"] = {
+        "messages": [
+            HumanMessage(
+                content="question",
+                id="u1",
+                additional_kwargs={"client_pending_id": "unverified-B", "other": "kept"},
+            )
+        ]
+    }
+    checkpoint["channel_versions"] = {"messages": 1}
+    saver.put(
+        {"configurable": {"thread_id": "thr", "checkpoint_ns": ""}}, checkpoint, {}, {"messages": 1}
+    )
+    conn.close()
+    harness = SimpleNamespace(
+        _checkpointer_instance=SimpleNamespace(
+            _backend=SimpleNamespace(_db_path=path), _checkpointer=saver
+        )
+    )
+    messages = _isolated_sqlite_checkpoint_messages(harness, "thr")
+    assert messages is not None and len(messages) == 1
+    assert messages[0].additional_kwargs == {"other": "kept"}
+
+
 def _delete_server(hub: WebSocketHub) -> tuple[MagicMock, MagicMock]:
     server = MagicMock()
     agent_row = MagicMock()

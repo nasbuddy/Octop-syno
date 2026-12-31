@@ -67,10 +67,12 @@ from octop.infra.gateway.process.harness_request import (
     build_harness_request,
 )
 from octop.infra.gateway.process.message_keys import (
+    CLIENT_PENDING_ID_KEY,
     INBOUND_ATTACHMENTS_KEY,
     STEER_CONTINUATION_KEY,
     chat_type_from_message,
     conversation_api_user_id,
+    parse_client_pending_id,
     resolve_user_id_for_message,
     session_key_from_message,
     session_metadata_from_message,
@@ -1965,6 +1967,11 @@ class GlobalProcessor:
                 command=msg.text,
                 response_lines=slash_lines,
                 user_id=user_id,
+                client_pending_id=(
+                    parse_client_pending_id(meta.get(CLIENT_PENDING_ID_KEY))
+                    if channel_type == "dashboard"
+                    else None
+                ),
             )
             self._hitl.expire_pending_for_thread(thread_id, agent_id=agent_id, user_id=user_id)
             self.teams.cancel_member_hitl(thread_id)
@@ -2341,6 +2348,10 @@ class GlobalProcessor:
         )
 
         message_kwargs: dict[str, Any] = {}
+        if msg.channel_type == "dashboard":
+            pending_id = parse_client_pending_id(meta.get(CLIENT_PENDING_ID_KEY))
+            if pending_id is not None:
+                message_kwargs[CLIENT_PENDING_ID_KEY] = pending_id
         if meta.get(STEER_CONTINUATION_KEY) is True:
             message_kwargs[STEER_CONTINUATION_KEY] = True
         composer = meta.get(COMPOSER_CTX_KEY)
@@ -2409,6 +2420,12 @@ class GlobalProcessor:
             message_id=client_message_id if isinstance(client_message_id, str) else None,
             api_user_id=conversation_api_user_id(msg),
         )
+        if CLIENT_PENDING_ID_KEY in message_kwargs and not getattr(
+            request["messages"][0], "id", None
+        ):
+            # A server ID anchors the trusted input through harness snapshots.
+            # Reusing a client correlation ID here would turn retries into deduplication.
+            request["messages"][0] = request["messages"][0].model_copy(update={"id": new_ulid()})
         if is_official:
             request.setdefault("configurable", {})[official.TURN_FLAG] = True
         self.teams.stamp_host_runtime(request, agent_id)
@@ -2982,13 +2999,17 @@ class GlobalProcessor:
         command: str,
         response_lines: list[str],
         user_id: int = 0,
+        client_pending_id: str | None = None,
     ) -> None:
         """Save slash history, honoring the command's checkpoint persistence policy."""
         from octop.infra.gateway.process.message_keys import AUTHOR_USER_ID_KEY  # noqa: PLC0415
 
         turn_id = new_ulid()
         response = "\n".join(response_lines).strip()
-        kwargs = {AUTHOR_USER_ID_KEY: user_id} if user_id > 0 else {}
+        kwargs: dict[str, Any] = {AUTHOR_USER_ID_KEY: user_id} if user_id > 0 else {}
+        pending_id = parse_client_pending_id(client_pending_id)
+        if pending_id is not None:
+            kwargs[CLIENT_PENDING_ID_KEY] = pending_id
         canonical: list[HumanMessage | AIMessage] = [
             HumanMessage(
                 content=command,

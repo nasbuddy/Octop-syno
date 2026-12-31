@@ -26,6 +26,7 @@ from octop.infra.gateway.media.attachment_hints import (
     is_vision_attachment,
 )
 from octop.infra.gateway.process.message_keys import (
+    CLIENT_PENDING_ID_KEY,
     INBOUND_ATTACHMENTS_KEY,
     STEER_CONTINUATION_KEY,
     resolve_user_id_for_message,
@@ -572,6 +573,9 @@ def _media_kind(media: ContentPart) -> str:
 def _continuation_inbound(original: InboundMessage, bundle: DrainBundle) -> InboundMessage:
     """Keep the steer frame's identity in history, distinct from the original question."""
     meta = dict(original.metadata or {})
+    # A queued continuation is a different user message. Never inherit the
+    # original ordinary send's correlation value as its persistence evidence.
+    meta.pop(CLIENT_PENDING_ID_KEY, None)
     meta.pop("_resume_of", None)
     meta["client_message_id"] = bundle.message_id
     meta[STEER_CONTINUATION_KEY] = True

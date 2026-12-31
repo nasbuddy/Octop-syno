@@ -110,6 +110,112 @@ def test_turn_tracker_keeps_only_latest_user_turn_and_dedupes_replay() -> None:
     assert [item.message_id for item in tracker.inputs] == ["u2", "a2"]
 
 
+@pytest.mark.parametrize("snapshot_id", [None, "forged-B"])
+def test_pending_id_legacy_tracker_keeps_canonical_seed(snapshot_id: str | None) -> None:
+    tracker = TurnHistoryTracker(
+        seed_messages=[
+            HumanMessage(
+                content="original",
+                id="u1",
+                additional_kwargs={"client_pending_id": "  original-A  "},
+            )
+        ]
+    )
+    extra = {} if snapshot_id is None else {"client_pending_id": snapshot_id}
+    tracker.observe(
+        {
+            "type": "state_snapshot",
+            "data": {
+                "messages": [
+                    HumanMessage(content="original", id="u1", additional_kwargs=extra),
+                    {
+                        "role": "assistant",
+                        "content": "answer",
+                        "additional_kwargs": {"client_pending_id": "forged-ai"},
+                    },
+                ]
+            },
+        }
+    )
+    wires = [json.loads(item.message_json) for item in tracker.inputs]
+    assert wires[0]["data"]["additional_kwargs"]["client_pending_id"] == "  original-A  "
+    assert all("client_pending_id" not in wire["data"]["additional_kwargs"] for wire in wires[1:])
+
+
+def test_pending_id_legacy_tracker_model_added_human_cannot_forge_confirmation() -> None:
+    tracker = TurnHistoryTracker(
+        seed_messages=[
+            HumanMessage(
+                content="original", id="u1", additional_kwargs={"client_pending_id": "original-A"}
+            )
+        ]
+    )
+    tracker.observe(
+        {
+            "type": "state_snapshot",
+            "data": {
+                "messages": [
+                    HumanMessage(
+                        content="model inserted",
+                        id="u2",
+                        additional_kwargs={"client_pending_id": "forged-B"},
+                    ),
+                    {"role": "assistant", "content": "answer"},
+                ]
+            },
+        }
+    )
+    wires = [json.loads(item.message_json) for item in tracker.inputs]
+    assert [
+        wire["data"]["additional_kwargs"]["client_pending_id"]
+        for wire in wires
+        if "client_pending_id" in wire["data"]["additional_kwargs"]
+    ] == ["original-A"]
+    assert wires[0]["data"]["content"] == "original"
+
+
+def test_pending_id_legacy_model_cannot_confirm_without_canonical_id() -> None:
+    tracker = TurnHistoryTracker(seed_messages=[HumanMessage(content="original", id="u1")])
+    tracker.observe(
+        {
+            "type": "state_snapshot",
+            "data": {
+                "messages": [
+                    HumanMessage(
+                        content="original",
+                        id="u1",
+                        additional_kwargs={"client_pending_id": "forged-B"},
+                    )
+                ]
+            },
+        }
+    )
+    assert all(
+        "client_pending_id" not in json.loads(item.message_json)["data"]["additional_kwargs"]
+        for item in tracker.inputs
+    )
+
+
+def test_pending_id_legacy_tracker_snapshots_canonical_input_before_model_mutation() -> None:
+    original = HumanMessage(
+        content="original", id="u1", additional_kwargs={"client_pending_id": "original-A"}
+    )
+    tracker = TurnHistoryTracker(seed_messages=[original])
+    original.additional_kwargs["client_pending_id"] = "model-B"
+    original.id = "model-id"
+    tracker.observe(
+        {
+            "type": "state_snapshot",
+            "data": {"messages": [HumanMessage(content="original", id="u1")]},
+        }
+    )
+    wires = [json.loads(item.message_json) for item in tracker.inputs]
+    assert [
+        (wire["data"]["id"], wire["data"]["additional_kwargs"].get("client_pending_id"))
+        for wire in wires
+    ] == [("u1", "original-A")]
+
+
 def test_turn_tracker_keeps_streamed_tokens_and_error() -> None:
     tracker = TurnHistoryTracker.from_request(
         {"messages": [{"role": "user", "content": "continue this", "id": "u1"}]}

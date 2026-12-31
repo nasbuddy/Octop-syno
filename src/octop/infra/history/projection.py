@@ -15,9 +15,11 @@ from octop.infra.db.repos._base import now_ts
 from octop.infra.db.repos.thread_messages import ThreadMessageInput
 from octop.infra.gateway.process.message_keys import (
     CHECKPOINT_TS_KEY,
+    CLIENT_PENDING_ID_KEY,
     STREAM_ERROR_CODE_KEY,
     STREAM_ERROR_FLAG,
     parse_checkpoint_ts_ms,
+    parse_client_pending_id,
 )
 
 _USER_ROLES = frozenset({"human", "user"})
@@ -137,6 +139,41 @@ def _convert_message(message: Any) -> Any:
     return convert_to_messages([message])[0] if isinstance(message, dict) else message
 
 
+def protect_pending_ids(messages: list[Any], trusted: list[Any]) -> list[Any]:
+    """Only canonical input IDs may associate a live history row with a client send."""
+    canonical: dict[str, Any] = {}
+    for message in trusted:
+        try:
+            converted = _convert_message(message)
+            message_id = getattr(converted, "id", None)
+            pending_id = parse_client_pending_id(
+                (getattr(converted, "additional_kwargs", None) or {}).get(CLIENT_PENDING_ID_KEY)
+            )
+            if _role(converted) in _USER_ROLES and message_id and pending_id is not None:
+                canonical[message_id] = converted
+        except Exception:
+            continue
+    seen: set[str] = set()
+    result: list[Any] = []
+    for message in messages:
+        try:
+            converted = _convert_message(message)
+            extra = dict(getattr(converted, "additional_kwargs", None) or {})
+            extra.pop(CLIENT_PENDING_ID_KEY, None)
+            message_id = getattr(converted, "id", None)
+            if _role(converted) in _USER_ROLES and message_id in canonical:
+                extra[CLIENT_PENDING_ID_KEY] = canonical[message_id].additional_kwargs[
+                    CLIENT_PENDING_ID_KEY
+                ]
+                seen.add(message_id)
+            result.append(converted.model_copy(update={"additional_kwargs": extra}))
+        except Exception:
+            continue
+    # A different model-generated HumanMessage must not replace the original
+    # input or acquire its correlation ID through the legacy user fallback.
+    return [message for key, message in canonical.items() if key not in seen] + result
+
+
 def message_input(message: Any) -> ThreadMessageInput | None:
     """Serialize one LangChain/dict message. Never invents ``checkpoint_ts``."""
     try:
@@ -242,6 +279,23 @@ class TurnHistoryTracker:
     _error_code: str | None = field(default=None, init=False)
     _turn_duration_ms: int | None = field(default=None, init=False)
 
+    def __post_init__(self) -> None:
+        self.seed_messages = list(self.seed_messages)
+        for index, message in enumerate(self.seed_messages):
+            try:
+                converted = _convert_message(message)
+                extra = getattr(converted, "additional_kwargs", None) or {}
+                if (
+                    _role(converted) in _USER_ROLES
+                    and getattr(converted, "id", None)
+                    and parse_client_pending_id(extra.get(CLIENT_PENDING_ID_KEY)) is not None
+                ):
+                    self.seed_messages[index] = converted.model_copy(
+                        update={"additional_kwargs": dict(extra)}
+                    )
+            except Exception:
+                continue
+
     def note_turn_duration(self, duration_ms: int) -> None:
         if duration_ms < 0:
             return
@@ -331,7 +385,7 @@ class TurnHistoryTracker:
             self._state_messages if state_has_user else [*self.seed_messages, *self._state_messages]
         )
         items = live_message_inputs(
-            source,
+            protect_pending_ids(source, self.seed_messages),
             dedupe_missing_ids=True,
         )
         if not self._inputs_cover_stream(items):

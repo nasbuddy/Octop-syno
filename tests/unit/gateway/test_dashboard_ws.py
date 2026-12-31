@@ -66,6 +66,119 @@ def _stream_frames(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def test_steer_continuation_does_not_inherit_normal_pending_id() -> None:
+    from octop.infra.gateway.steer import DrainBundle
+    from octop.infra.gateway.ws.ws_channel import _continuation_inbound
+
+    original = InboundMessage(
+        channel_id=WS_CHANNEL_ID,
+        channel_type="dashboard",
+        tenant_id="agent-1",
+        content=[TextContent(text="original")],
+        metadata={"thread_id": "thread-1", "client_pending_id": "original-id"},
+    )
+    bundle = DrainBundle(
+        turn_id="turn-1",
+        text="queued follow-up",
+        client_pending_ids=["steer-1"],
+        pending_ids=["p-1"],
+        message_id="msg-steer-1",
+    )
+    continuation = _continuation_inbound(original, bundle)
+    assert "client_pending_id" not in continuation.metadata
+    assert continuation.metadata["thread_id"] == "thread-1"
+    assert original.metadata["client_pending_id"] == "original-id"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["auto", "follow_up"])
+async def test_idle_pending_id_does_not_add_an_ack_or_enqueue(delivery: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from octop.api.routers.chat.ws import _maybe_admit_steer
+    from octop.infra.gateway.steer import SteerCoordinator
+
+    sender = AsyncMock()
+    coordinator = SteerCoordinator()
+    handled = await _maybe_admit_steer(
+        text="question",
+        thread_id="t",
+        delivery=delivery,
+        client_pending_id="682ab41e-0f1b-4d1b-a3f9-00b5dbda599d",
+        expected_turn_id=None,
+        steer=coordinator,
+        hub=WebSocketHub(),
+        send_frame=sender,
+        hitl_paused=False,
+    )
+    assert handled is False
+    sender.assert_not_awaited()
+    assert coordinator.get_state("t") is None
+
+
+@pytest.mark.asyncio
+async def test_dashboard_slash_pending_id_is_persisted_with_original_user(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from octop.infra.db.migrate import run_migrations
+    from octop.infra.db.pool import SqlitePool
+    from octop.infra.db.repos.agents import AgentRepo
+    from octop.infra.db.repos.thread_messages import ThreadMessageRepo
+    from octop.infra.db.repos.threads import ThreadRepo
+    from octop.infra.db.repos.users import UserRepo
+    from octop.infra.gateway.process.processor import GlobalProcessor
+    from octop.infra.gateway.slash.dispatcher import build_default_dispatcher
+
+    db = SqlitePool(tmp_path / "slash.sqlite")
+    run_migrations(db)
+    uid = UserRepo(db).create(username="test", password_hash="hash", role="user")
+    agents = AgentRepo(db)
+    agents.create(agent_id="a", user_id=uid, name="Agent")
+    ThreadRepo(db).insert(
+        thread_id="t", agent_id="a", user_id=uid, channel_type="dashboard", session_key="s"
+    )
+    history = ThreadMessageRepo(db)
+    history.mark_projection("t", "ready")
+    manager = MagicMock()
+    manager.ensure_expert_runtime = AsyncMock()
+    manager.get_agent.return_value.aappend_messages = AsyncMock(
+        side_effect=lambda _, messages: messages
+    )
+    processor = GlobalProcessor(
+        agent_manager=manager,
+        thread_registry=MagicMock(),
+        audit_repo=MagicMock(),
+        agent_repo=agents,
+        user_repo=MagicMock(),
+        connector_repo=MagicMock(),
+        dispatcher=build_default_dispatcher(),
+        thread_message_repo=history,
+    )
+    pending_id = "  682AB41E-0F1B-4D1B-A3F9-00B5DBDA599D  "
+    msg = InboundMessage(
+        channel_id=WS_CHANNEL_ID,
+        channel_type="dashboard",
+        tenant_id="a",
+        channel_subject=ChannelSubject(subject_id=str(uid)),
+        content=[TextContent(text="/help")],
+        metadata={"session_key": "s", "thread_id": "t", "client_pending_id": pending_id},
+    )
+    try:
+        chunks = [chunk async for chunk in processor.iter_turn_chunks(msg)]
+        rows, _ = history.page("t", limit=10)
+        assert chunks[-1]["type"] == "done"
+        assert (
+            json.loads(rows[0].message_json)["data"]["additional_kwargs"]["client_pending_id"]
+            == pending_id
+        )
+        assert (
+            "client_pending_id" not in json.loads(rows[1].message_json)["data"]["additional_kwargs"]
+        )
+        assert not any(chunk["type"] == "steer.ack" for chunk in chunks)
+    finally:
+        db.close()
+
+
 @pytest.mark.asyncio
 async def test_ws_hub_push() -> None:
     hub = WebSocketHub()

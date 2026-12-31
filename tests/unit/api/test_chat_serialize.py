@@ -14,6 +14,31 @@ from octop.api.routers.chat.serialize import (
 from octop.api.routers.chat.sse import dumps_ws_frame, json_chunk_default
 
 
+def test_history_pending_id_is_exact_and_user_only() -> None:
+    pending_id = "  682AB41E-0F1B-4D1B-A3F9-00B5DBDA599D  "
+    extra = {"client_pending_id": pending_id}
+    user = _serialize_history_message(HumanMessage(content="question", additional_kwargs=extra))
+    assert user is not None and user["client_pending_id"] == pending_id
+    for message in (
+        AIMessage(content="answer", additional_kwargs=extra),
+        ToolMessage(content="result", tool_call_id="call", additional_kwargs=extra),
+    ):
+        entry = _serialize_history_message(message)
+        assert entry is not None and "client_pending_id" not in entry
+    assert (
+        _serialize_history_message(SystemMessage(content="system", additional_kwargs=extra)) is None
+    )
+
+
+@pytest.mark.parametrize("value", [None, "", " \t ", True, 123, {}, [], "x" * 129])
+def test_history_pending_id_ignores_invalid_or_old_values(value: object) -> None:
+    for extra in ({}, {"client_pending_id": value}):
+        entry = _serialize_history_message(
+            HumanMessage(content="old question", additional_kwargs=extra)
+        )
+        assert entry is not None and "client_pending_id" not in entry
+
+
 def test_json_chunk_default_serializes_langchain_messages() -> None:
     chunk = {
         "type": "state_update",

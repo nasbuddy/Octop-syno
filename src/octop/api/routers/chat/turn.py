@@ -27,6 +27,7 @@ from octop.infra.gateway.media.attachment_hints import (
 )
 from octop.infra.gateway.media.inbound_store import inbound_rel_path
 from octop.infra.gateway.process.message_keys import (
+    CLIENT_PENDING_ID_KEY,
     COMPOSER_CTX_KEY,
     INBOUND_ATTACHMENTS_KEY,
     build_composer_context,
@@ -374,6 +375,8 @@ def build_dashboard_inbound(
         "thread_id": prepared.thread_id,
         "user_is_admin": user_is_admin,
     }
+    if turn.client_pending_id is not None:
+        metadata[CLIENT_PENDING_ID_KEY] = turn.client_pending_id
     if prepared.mcp_servers is not None:
         # Including [] — Dashboard opt-out of default_open for this turn.
         metadata["mcp_servers"] = list(prepared.mcp_servers)

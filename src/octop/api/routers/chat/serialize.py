@@ -25,13 +25,16 @@ from octop.infra.gateway.media.tool_media import (
 from octop.infra.gateway.process.message_keys import (
     AUTHOR_USER_ID_KEY,
     CHECKPOINT_TS_KEY,
+    CLIENT_PENDING_ID_KEY,
     COMPOSER_CTX_KEY,
     INBOUND_ATTACHMENTS_KEY,
     STEER_CONTINUATION_KEY,
     STREAM_ERROR_CODE_KEY,
     STREAM_ERROR_FLAG,
     parse_checkpoint_ts_ms,
+    parse_client_pending_id,
 )
+from octop.infra.history.projection import protect_pending_ids
 from octop.infra.history.projection import _repair_surrogates
 from octop.infra.utils.llm_text import strip_thinking as _strip_thinking
 from octop.infra.utils.locale import normalize_locale
@@ -396,7 +399,9 @@ async def _load_checkpoint_messages(
         try:
             msgs = list(await harness.aget_history(thread_id, limit=fetch_limit))
             if msgs:
-                return _slice_message_page(msgs, limit=limit, offset=offset)
+                return _slice_message_page(
+                    protect_pending_ids(msgs, []), limit=limit, offset=offset
+                )
         except Exception:
             logger.warning(
                 "aget_history failed for thread=%s",
@@ -407,7 +412,7 @@ async def _load_checkpoint_messages(
         try:
             state = await harness.graph.aget_state({"configurable": {"thread_id": thread_id}})
             raw = list((state.values or {}).get("messages") or [])
-            return _slice_message_page(raw, limit=limit, offset=offset)
+            return _slice_message_page(protect_pending_ids(raw, []), limit=limit, offset=offset)
         except Exception:
             logger.warning(
                 "graph.aget_state failed for thread=%s",
@@ -504,7 +509,7 @@ def _isolated_sqlite_checkpoint_messages(
         config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
         for checkpoint_tuple in isolated.list(config, limit=1):
             messages = checkpoint_tuple.checkpoint.get("channel_values", {}).get("messages", [])
-            return list(messages) if isinstance(messages, list) else []
+            return protect_pending_ids(messages, []) if isinstance(messages, list) else []
         return []
     finally:
         conn.close()
@@ -602,7 +607,9 @@ async def _backfill_thread_projection(
             raw = session_rows
         from octop.infra.history.projection import message_inputs  # noqa: PLC0415
 
-        projected = await asyncio.to_thread(message_inputs, list(raw))
+        # A checkpoint has no independent proof that a client supplied these
+        # model-visible kwargs. Only live recorded rows retain confirmation IDs.
+        projected = await asyncio.to_thread(message_inputs, protect_pending_ids(list(raw), []))
         await asyncio.to_thread(repo.replace_all, thread_id, projected)
     except Exception as exc:
         logger.exception("history projection backfill failed for thread=%s", thread_id)
@@ -1192,6 +1199,9 @@ def _serialize_history_message(
     if isinstance(usage, dict) and usage:
         entry["usage"] = usage
     if role == "user":
+        pending_id = parse_client_pending_id(additional_kwargs.get(CLIENT_PENDING_ID_KEY))
+        if pending_id is not None:
+            entry[CLIENT_PENDING_ID_KEY] = pending_id
         if additional_kwargs.get(STEER_CONTINUATION_KEY) is True:
             entry["steer"] = True
         raw_ctx = additional_kwargs.get(COMPOSER_CTX_KEY)
