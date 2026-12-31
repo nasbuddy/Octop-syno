@@ -1,8 +1,13 @@
 import { webcrypto } from "node:crypto";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import svgr from "vite-plugin-svgr";
 import { VitePWA } from "vite-plugin-pwa";
 import path from "path";
+
+import { monacoSameOrigin } from "./vite/monaco.ts";
+import { precompressAssets } from "./vite/precompress.ts";
+import { suppressViteDisconnectReload } from "./vite/suppress-disconnect-reload.ts";
 
 // serialize-javascript@7 (pulled in by vite-plugin-pwa → @rollup/plugin-terser)
 // expects Web Crypto globals during `vite build`. Node <19 does not define them.
@@ -11,45 +16,6 @@ if (typeof globalThis.crypto === "undefined") {
     value: webcrypto,
     configurable: true,
   });
-}
-
-/**
- * Vite's `@vite/client` always opens a WebSocket. When that socket drops it
- * does `waitForSuccessfulPing` → `location.reload()`. On Safari + listen
- * port 80 (empty `location.port`) / LAN / `hmr: false`, the socket fails
- * repeatedly and the whole SPA looks like it is "periodically refreshing".
- *
- * `server.hmr: false` does NOT disable this client (Vite still uses the WS
- * for overlays / full-reload). Patch the disconnect path instead.
- */
-function suppressViteDisconnectReload(): Plugin {
-  return {
-    name: "octop-suppress-vite-disconnect-reload",
-    apply: "serve",
-    enforce: "pre",
-    transform(code, id) {
-      const isViteClient =
-        id.includes("vite/dist/client/client.mjs") ||
-        id.includes("vite/dist/client/client.js") ||
-        /(?:^|\/)@vite\/client(?:\?|$)/.test(id);
-      if (!isViteClient) return;
-      if (!code.includes("server connection lost")) return;
-
-      let next = code.replace(
-        /await waitForSuccessfulPing\(([^)]*)\);\s*location\.reload\(\);/g,
-        "await waitForSuccessfulPing($1); console.warn('[vite] WS restored; reload suppressed');",
-      );
-      // Fallback if formatting differs across Vite versions.
-      if (next === code && code.includes("location.reload()")) {
-        next = code.replace(
-          /console\.log\(`\[vite\] server connection lost\. Polling for restart\.\.\.`\);[\s\S]*?location\.reload\(\);/,
-          'console.warn("[vite] server connection lost (reload suppressed)"); return;',
-        );
-      }
-      if (next === code) return;
-      return { code: next, map: null };
-    },
-  };
 }
 
 function normalizeViteBase(raw: string | undefined): string {
@@ -73,6 +39,9 @@ export default defineConfig(({ mode }) => {
 
   const isProd = mode === "production";
   const analyze = env.ANALYZE === "true";
+  // BUILD_FAST=1：本地看效果专用。跳过压缩与 PWA 预缓存，并放开 Rollup 并发，
+  // 产物功能一致、体积更大，只用于 dev/8088 预览，发布前请跑标准 build。
+  const fast = process.env.BUILD_FAST === "1";
   // Dev server defaults to Vite's :5173. Override with VITE_DEV_PORT (e.g. 80
   // for LAN / same-origin setups). Must stay in sync with server.hmr.clientPort.
   const devServerPort = Number(process.env.VITE_DEV_PORT || 5173);
@@ -111,54 +80,64 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         maxParallelFileOps: 3,
         output: {
-          entryFileNames: "assets/index.[hash].js",
+          entryFileNames: "assets/app-entry.[hash].js",
           chunkFileNames: "assets/[name].[hash].js",
           assetFileNames: "assets/[name].[hash].[ext]",
           manualChunks(id) {
-            if (id.includes("node_modules")) {
-              if (id.includes("react-dom")) return "vendor-react";
-              if (id.includes("react-router")) return "vendor-react";
-              if (/\/node_modules\/react\//.test(id)) return "vendor-react";
-              // Keep rc-* with antd in one chunk. Splitting rc-* into vendor-rc
-              // creates a circular chunk (vendor-rc ↔ vendor-antd) that breaks
-              // production with "Cannot access 'FastColor' before initialization".
-              if (id.includes("rc-")) return "vendor-antd";
-              if (id.includes("/antd/")) return "vendor-antd";
-              if (id.includes("antd-style")) return "vendor-antd";
-              if (id.includes("@ant-design")) return "vendor-antd";
-              if (id.includes("@xterm")) return "vendor-xterm";
-              // mermaid + deps are dynamically imported — skip manualChunks so
-              // Vite generates async chunks automatically.
-              if (
-                id.includes("mermaid") ||
-                id.includes("cytoscape") ||
-                id.includes("dagre") ||
-                id.includes("elkjs") ||
-                id.includes("cose-bilkent")
-              )
-                return undefined;
-              if (
-                id.includes("react-markdown") ||
-                id.includes("remark-gfm") ||
-                id.includes("remark-") ||
-                id.includes("rehype-") ||
-                id.includes("katex")
-              )
-                return "vendor-markdown";
-              if (
-                id.includes("react-syntax-highlighter") ||
-                id.includes("refractor") ||
-                id.includes("highlight.js")
-              )
-                return undefined;
-              if (id.includes("lucide-react")) return "vendor-icons";
-              if (
-                id.includes("i18next") ||
-                id.includes("ahooks") ||
-                id.includes("jszip")
-              )
-                return "vendor-utils";
-            }
+            if (!id.includes("node_modules")) return;
+            if (id.includes("react-dom")) return "vendor-react";
+            if (id.includes("react-router")) return "vendor-react";
+            if (/\/node_modules\/react\//.test(id)) return "vendor-react";
+            if (id.includes("@xterm")) return "vendor-xterm";
+            // mermaid + deps are dynamically imported — skip manualChunks so
+            // Vite generates async chunks automatically.
+            if (
+              id.includes("mermaid") ||
+              id.includes("cytoscape") ||
+              id.includes("dagre") ||
+              id.includes("elkjs") ||
+              id.includes("cose-bilkent")
+            )
+              return undefined;
+            if (
+              id.includes("react-markdown") ||
+              id.includes("remark-gfm") ||
+              id.includes("remark-") ||
+              id.includes("rehype-") ||
+              id.includes("katex")
+            )
+              return "vendor-markdown";
+            if (
+              id.includes("react-syntax-highlighter") ||
+              id.includes("refractor") ||
+              id.includes("highlight.js")
+            )
+              return undefined;
+            // One language pack is loaded at boot. Leaving both locales in
+            // vendor-antd would put the unused pack on the first paint.
+            if (id.includes("/antd/locale/") || id.includes("/antd/es/locale/"))
+              return undefined;
+            // ColorPicker is opened from the account drawer. Keeping it out
+            // of the shared antd chunk lets that drawer load it on demand.
+            if (
+              id.includes("/antd/es/color-picker/") ||
+              id.includes("/antd/lib/color-picker/")
+            )
+              return undefined;
+            // antd and rc-* stay in one chunk. Different chunk names cycle
+            // and throw "Cannot access 'FastColor' before initialization".
+            // Leaving them ungrouped makes Rollup fold route modules (PDF,
+            // JSZip, page screens) into the entry.
+            if (
+              id.includes("rc-") ||
+              id.includes("/antd/") ||
+              id.includes("antd-style") ||
+              id.includes("@ant-design")
+            )
+              return "vendor-antd";
+            // lucide-react, i18next, ahooks, and jszip are not hoisted.
+            // A single vendor-icons / vendor-utils chunk pulled route-only
+            // icons and JSZip onto the entry.
           },
         },
       },
@@ -182,10 +161,13 @@ export default defineConfig(({ mode }) => {
       MOBILE: false,
     },
     plugins: [
+      monacoSameOrigin(__dirname),
       suppressViteDisconnectReload(),
       react(),
+      svgr(),
       VitePWA({
-        disable: env.VITE_DSM_AUTH === "1",
+        // fast 模式或 DSM 原生模式不生成 Service Worker。
+        disable: fast || env.VITE_DSM_AUTH === "1",
         // prompt: new SW stays in waiting until the user accepts via
         // PwaUpdatePrompt → applyUpdate() → SKIP_WAITING. Avoid autoUpdate
         // skipWaiting + page reload loops (especially Safari/WebKit).
@@ -194,29 +176,27 @@ export default defineConfig(({ mode }) => {
         injectRegister: false,
         // Use public/manifest.json directly instead of auto-generating one.
         manifest: false,
-        // Include the offline fallback in the SW precache.
-        includeAssets: [
-          "offline.html",
-          "logo_vertical_dark.svg",
-          "logo_vertical_white.svg",
-          "logo_horizontal_dark.png",
-          "logo_horizontal_white.png",
-          "pwa-192.png",
-          "pwa-512.png",
-          "apple-touch-icon.png",
-        ],
+        // Only the shell is immutable. Even legacy logo URLs can now
+        // serve different artwork after an administrator saves or resets.
+        includeAssets: ["offline.html"],
         workbox: {
-          // Precache hashed entry + vendor chunks. Do NOT precache index.html:
-          // Cache-First on the shell pins a stale HTML that points at deleted
-          // hashes after deploy (white screen until a hard refresh).
+          // Notification clicks are handled here. The production worker must
+          // not skipWaiting; notify-sw.js only does that when it is the worker.
+          importScripts: ["notify-sw.js"],
+          // Precache the entry and the chunks it loads first. Do NOT match
+          // `assets/index.*.js`: Rollup names lazy route modules `index`,
+          // and Cache-First on index.html pins a stale shell after deploy.
+          // ``.br`` / ``.gz`` siblings are not URLs.
           globPatterns: [
-            "assets/index.*.js",
-            "assets/vendor-*.js",
-            "assets/*.{css,woff2}",
+            "assets/app-entry.*.js",
+            "assets/vendor-react.*.js",
+            "assets/vendor-antd.*.js",
+            "assets/*.woff2",
           ],
-          // vendor-antd (incl. the ColorPicker color engine) exceeds the
-          // 2 MiB workbox default; raise the precache limit so it stays
-          // offline-available instead of silently skipped.
+          globIgnores: ["**/*.br", "**/*.gz"],
+          // vendor-antd exceeds the 2 MiB workbox default. Raise the limit
+          // so it is cached instead of skipped.
+
           maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
           // FastAPI already serves the SPA fallback. A Workbox NavigationRoute
           // would Cache-First the old shell; use NetworkFirst below instead.
@@ -226,6 +206,25 @@ export default defineConfig(({ mode }) => {
           // Do not activate updated workers until the user confirms (SKIP_WAITING).
           skipWaiting: false,
           runtimeCaching: [
+            {
+              // A bounded copy of public artwork for offline starts. Revalidate
+              // online even after a reset, while a stale tab may still be open.
+              urlPattern: ({ url, sameOrigin }) =>
+                sameOrigin &&
+                (url.pathname.endsWith("/api/branding/image") ||
+                  (!url.pathname.includes("/api/") &&
+                    /\/(?:favico\.svg|logo_(?:mark|vertical_dark|vertical_white)\.svg|logo_horizontal_(?:dark|white)\.png|pwa-(?:192|512)\.png|apple-touch-icon\.png)$/.test(
+                      url.pathname,
+                    ))),
+              handler: "NetworkFirst",
+              options: {
+                cacheName: "octop-brand-assets",
+                expiration: {
+                  maxEntries: 16,
+                  maxAgeSeconds: 30 * 24 * 60 * 60,
+                },
+              },
+            },
             {
               // Always revalidate the HTML shell so a new deploy is picked up
               // without a hard refresh. Last good copy is kept for offline.
@@ -264,9 +263,10 @@ export default defineConfig(({ mode }) => {
               },
             },
             {
-              // Read-only API calls (chat history, files, config).
+              // Read-only API calls (chat history, workspace tree, memory).
               // NetworkFirst ensures fresh data when online; cache used offline.
-              urlPattern: /^\/api\/(chats|agent\/files|agent\/memory)/,
+              urlPattern:
+                /^\/api\/(?:chats|agent\/(?:files|memory)|agents\/[^/]+\/(?:chats|threads|workspace\/tree|memory))/,
               handler: "NetworkFirst",
               options: {
                 cacheName: "api-readonly",
@@ -287,6 +287,7 @@ export default defineConfig(({ mode }) => {
         },
       }),
       ...extraPlugins,
+      precompressAssets(),
     ],
     css: {
       modules: {

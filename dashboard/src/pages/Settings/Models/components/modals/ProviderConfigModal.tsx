@@ -23,9 +23,16 @@ import {
 import { Download, Key, Loader2, Trash2, X, Zap } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { request } from "../../../../../api/request";
+import { ApiResponseError } from "../../../../../api/responseError";
 import type { ProviderRow, ProviderModel } from "../../useProviders";
-import { isEmbeddingModel } from "../../useProviders";
+import {
+  isEmbeddingModel,
+  isRerankModel,
+  providerDisplayName,
+  providerHasCredential,
+} from "../../useProviders";
 import { fetchProviderModels, testProviderDraft } from "../../providerApi";
+import { inferInputModalities } from "../../wizardModelMeta";
 import { getProviderDocs } from "../../../../../assets/providers";
 import { ollamaModelApi } from "../../../../../api/modules/ollamaModel";
 import { onnxModelApi } from "../../../../../api/modules/onnxModel";
@@ -33,8 +40,22 @@ import {
   setOnnxDownloadProgressHandler,
   watchOnnxDownload,
 } from "../../../../../api/modules/onnxDownloadWatcher";
-import { looksLikeOllamaProvider, isOnnxProviderRow } from "../../presetUtils";
+import {
+  CODEX_PROVIDER_NAME,
+  looksLikeOllamaProvider,
+  isOnnxProviderRow,
+} from "../../presetUtils";
+import {
+  isMagpieProvider,
+  magpieIntegrationExtra,
+  magpieRefreshBody,
+  magpieRefreshConnectionChanged,
+  magpieRefreshLeavesDirty,
+  planMagpieSync,
+} from "../../magpie";
 import { expandOllamaDownloadedIds } from "../../ollamaNames";
+import { CodexOAuthConnect } from "../CodexOAuthConnect";
+import { MagpieServerNotice } from "../MagpieServerNotice";
 import { ModelListEditor } from "./ModelListEditor";
 import { StreamUsageAdvanced } from "../StreamUsageAdvanced";
 import { TestStreamHint } from "../TestStreamHint";
@@ -58,6 +79,7 @@ interface OllamaDownloadTaskResponse {
 }
 
 interface ProviderConfigForm {
+  display_name?: string;
   base_url?: string;
   api_key?: string;
   model?: string;
@@ -71,6 +93,7 @@ interface ProviderConfigModalProps {
   open: boolean;
   onClose: () => void;
   onSaved: () => void | Promise<void>;
+  onOnnxDepsChange?: (available: boolean) => void;
   /** API path prefix for PATCH/test. Defaults to "/providers". */
   apiPrefix?: string;
 }
@@ -87,6 +110,7 @@ export function ProviderConfigModal({
   open,
   onClose,
   onSaved,
+  onOnnxDepsChange,
   apiPrefix = "/providers",
 }: ProviderConfigModalProps) {
   const { t } = useTranslation();
@@ -98,9 +122,13 @@ export function ProviderConfigModal({
   const [form] = Form.useForm<ProviderConfigForm>();
   const [draftModels, setDraftModels] = useState<ProviderModel[]>([]);
 
-  const hasApiKey = !!provider.api_key && provider.api_key.length > 0;
+  const isCodexOAuth = provider.name === CODEX_PROVIDER_NAME;
+  const [codexReady, setCodexReady] = useState(false);
+  const hasApiKey = providerHasCredential(provider);
+  const needsOAuth = isCodexOAuth && !(codexReady && hasApiKey);
   const isOllama = looksLikeOllamaProvider(provider);
   const isOnnx = isOnnxProviderRow(provider);
+  const isMagpie = isMagpieProvider(provider);
   const [downloadedIds, setDownloadedIds] = useState<string[]>([]);
   const [downloadingIds, setDownloadingIds] = useState<string[]>([]);
   const [onnxSizeById, setOnnxSizeById] = useState<Record<string, number>>({});
@@ -159,13 +187,6 @@ export function ProviderConfigModal({
             model: defaultModel,
           }),
         });
-        if (isOnnx) {
-          await onnxModelApi.updateConfig({
-            enabled: true,
-            model: modelId,
-            download_if_missing: false,
-          });
-        }
         await onSaved();
       } catch (err) {
         message.warning(
@@ -196,7 +217,11 @@ export function ProviderConfigModal({
       setOllamaUnavailable(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes("503") || msg.includes("connect")) {
+      if (
+        (err instanceof ApiResponseError && err.status === 503) ||
+        msg.includes("503") ||
+        msg.includes("connect")
+      ) {
         setOllamaUnavailable(true);
       }
       setOllamaModels([]);
@@ -406,11 +431,13 @@ export function ProviderConfigModal({
       } else if (isOnnx) {
         const st = await onnxModelApi.getStatus();
         setDownloadedIds(st.local_models || []);
+        onOnnxDepsChange?.(st.deps_available !== false);
       }
     } catch (err) {
       if (isOllama) {
         const msg = err instanceof Error ? err.message : String(err);
         if (
+          (err instanceof ApiResponseError && err.status === 503) ||
           msg.includes("503") ||
           msg.includes("connect") ||
           msg.includes("disabled")
@@ -421,7 +448,7 @@ export function ProviderConfigModal({
         setDownloadedIds([]);
       }
     }
-  }, [isOllama, isOnnx]);
+  }, [isOllama, isOnnx, onOnnxDepsChange]);
 
   const formatSizeGb = useCallback(
     (sizeGb?: number | null) => {
@@ -657,17 +684,19 @@ export function ProviderConfigModal({
     if (!open) return;
     // Only hydrate when the modal opens (or provider id changes), so
     // background refreshes / local model toggles do not reset the form.
-    const currentDefaultModel = provider.models?.length
-      ? provider.models[0].id
-      : "";
+    const savedModel = (provider.model ?? "").trim();
     form.setFieldsValue({
+      display_name: provider.display_name ?? "",
       kind: provider.kind,
       base_url: provider.base_url ?? "",
       api_key: undefined,
-      model: currentDefaultModel,
       note: provider.note ?? "",
       stream_usage: provider.stream_usage !== false,
     });
+    // undefined is skipped by setFieldsValue, so an empty default has to be
+    // reset or the previous provider's model stays selected.
+    if (savedModel) form.setFieldValue("model", savedModel);
+    else form.resetFields(["model"]);
     setDraftModels(
       (provider.models ?? []).map((m) => ({
         ...m,
@@ -676,6 +705,38 @@ export function ProviderConfigModal({
     );
     setFormDirty(false);
   }, [open, provider.id, form]);
+
+  // The account catalog is saved on the server while this drawer remains open.
+  // Keep unsaved edits to surviving models, never resurrect a retired id.
+  const previousCatalog = useRef(provider.models);
+  useEffect(() => {
+    const previous = previousCatalog.current;
+    previousCatalog.current = provider.models;
+    if (!isCodexOAuth || !open || previous === provider.models) return;
+    const saved = new Map(previous.map((model) => [model.id, model]));
+    setDraftModels((draft) => {
+      const edits = new Map(
+        draft
+          .filter((m) => {
+            const old = saved.get(m.id);
+            return (
+              old &&
+              JSON.stringify({ ...old, enabled: old.enabled !== false }) !==
+                JSON.stringify(m)
+            );
+          })
+          .map((m) => [m.id, m]),
+      );
+      return provider.models.map((m) => edits.get(m.id) ?? m);
+    });
+    const selected = form.getFieldValue("model");
+    if (
+      selected &&
+      !provider.models.some((m) => m.id === selected && m.enabled !== false)
+    ) {
+      form.resetFields(["model"]);
+    }
+  }, [form, isCodexOAuth, open, provider.models]);
 
   const handleModelsChange = (models: ProviderModel[]) => {
     setDraftModels(models);
@@ -688,11 +749,17 @@ export function ProviderConfigModal({
       setSaving(true);
 
       const payload: Record<string, unknown> = {};
+      const trimmedDisplayName = (values.display_name ?? "").trim();
+      if (trimmedDisplayName !== (provider.display_name ?? "").trim())
+        payload.display_name = trimmedDisplayName || null;
       if (values.kind !== provider.kind) payload.kind = values.kind;
-      if ((values.base_url ?? "") !== (provider.base_url ?? ""))
-        payload.base_url = values.base_url?.trim() || null;
-      if (values.api_key !== undefined && values.api_key !== "")
-        payload.api_key = values.api_key.trim();
+      // OAuth owns the endpoint and credentials, even after an account switch.
+      if (!isCodexOAuth) {
+        if ((values.base_url ?? "") !== (provider.base_url ?? ""))
+          payload.base_url = values.base_url?.trim() || null;
+        if (values.api_key !== undefined && values.api_key !== "")
+          payload.api_key = values.api_key.trim();
+      }
       if ((values.note ?? "") !== (provider.note ?? ""))
         payload.note = values.note?.trim() || null;
       const embeddingLane = provider.purpose === "embedding" || isOnnx;
@@ -705,19 +772,17 @@ export function ProviderConfigModal({
         payload.stream_usage = Boolean(values.stream_usage);
       }
       // default model
-      const existingDefault = provider.models?.length
-        ? provider.models[0].id
-        : "";
-      if ((values.model ?? "") !== existingDefault)
+      const existingDefault = (provider.model ?? "").trim();
+      if ((values.model ?? "").trim() !== existingDefault)
         payload.model = values.model?.trim() || null;
 
       const modelsForSave =
         embeddingLane && !isOnnx
-          ? draftModels.map((m) => ({
-              ...m,
-              embedding: true,
-              task: "embedding",
-            }))
+          ? draftModels.map((m) =>
+              isEmbeddingModel(m, true)
+                ? { ...m, embedding: true, task: "embedding" }
+                : m,
+            )
           : draftModels;
       const modelsChanged =
         JSON.stringify(
@@ -740,7 +805,11 @@ export function ProviderConfigModal({
         method: "PATCH",
         body: JSON.stringify(payload),
       });
-      message.success(t("models.providerConfigSaved", { name: provider.name }));
+      message.success(
+        t("models.providerConfigSaved", {
+          name: trimmedDisplayName || provider.name,
+        }),
+      );
       await onSaved();
       setFormDirty(false);
       onClose();
@@ -755,9 +824,10 @@ export function ProviderConfigModal({
   };
 
   const handleRevoke = () => {
+    const displayLabel = provider.display_name?.trim() || provider.name;
     modal.confirm({
       title: t("models.revokeConfirmTitle"),
-      content: t("models.revokeConfirmContentSimple", { name: provider.name }),
+      content: t("models.revokeConfirmContentSimple", { name: displayLabel }),
       okText: t("models.revoke"),
       okButtonProps: { danger: true },
       cancelText: t("common.cancel"),
@@ -770,7 +840,7 @@ export function ProviderConfigModal({
           await onSaved();
           onClose();
           message.success(
-            t("models.authorizationRevokedSimpleAlt", { name: provider.name }),
+            t("models.authorizationRevokedSimpleAlt", { name: displayLabel }),
           );
         } catch (err) {
           message.error(
@@ -834,24 +904,25 @@ export function ProviderConfigModal({
         return;
       }
 
+      const model = draftModels.find((m) => m.id === modelId);
       const embedding =
-        provider.purpose === "embedding" ||
-        isOnnx ||
-        isEmbeddingModel(draftModels.find((m) => m.id === modelId));
-      const apiMode = draftModels.find((m) => m.id === modelId)?.api_mode;
-      const apiFallback = draftModels.find((m) => m.id === modelId)
-        ?.api_fallback;
+        provider.purpose === "embedding" || isEmbeddingModel(model);
+      const rerank = isRerankModel(model ?? { id: modelId });
+      const apiMode = model?.api_mode;
+      const apiFallback = model?.api_fallback;
       const result =
         useDraft || !hasApiKey
           ? await testProviderDraft({
               name: provider.name,
               kind: provider.kind,
-              api_key: draftApiKey || provider.api_key || undefined,
+              api_key: draftApiKey || undefined,
+              provider_id: draftApiKey ? undefined : provider.id,
               base_url: draftBaseUrl || provider.base_url,
               model_id: modelId,
               api_mode: apiMode,
               api_fallback: apiFallback,
               embedding,
+              rerank,
             })
           : await request<{
               ok: boolean;
@@ -866,6 +937,7 @@ export function ProviderConfigModal({
                 api_mode: apiMode,
                 api_fallback: apiFallback,
                 embedding,
+                rerank,
               }),
             });
 
@@ -877,9 +949,15 @@ export function ProviderConfigModal({
             result.latency_ms != null
               ? t("models.testConnectionLatency", { time: result.latency_ms })
               : "";
+          const displayLabel =
+            (
+              form.getFieldValue("display_name") as string | undefined
+            )?.trim() ||
+            provider.display_name?.trim() ||
+            provider.name;
           message.success(
             t("models.testConnectionSuccess", {
-              name: provider.name,
+              name: displayLabel,
               latency,
             }),
           );
@@ -941,8 +1019,7 @@ export function ProviderConfigModal({
       }
       const draftApiKey = (values.api_key as string | undefined)?.trim();
       const draftBaseUrl = (values.base_url as string | undefined)?.trim();
-      const apiKey = draftApiKey || provider.api_key || "";
-      if (!apiKey) {
+      if (!draftApiKey && !hasApiKey) {
         message.warning(t("models.pleaseEnterApiKey"));
         return;
       }
@@ -950,9 +1027,11 @@ export function ProviderConfigModal({
       setFetchingModels(true);
       const result = await fetchProviderModels({
         kind: "openai",
-        api_key: apiKey,
+        api_key: draftApiKey || undefined,
+        provider_id: draftApiKey ? undefined : provider.id,
         base_url: draftBaseUrl || provider.base_url,
         name: provider.name,
+        extra_json: isMagpie ? magpieIntegrationExtra() : undefined,
       });
       if (!result.ok) {
         message.error(
@@ -960,6 +1039,79 @@ export function ProviderConfigModal({
             error: result.error ?? "unknown",
           }),
         );
+        return;
+      }
+      if (isMagpie) {
+        const plan = planMagpieSync(draftModels, result.models ?? []);
+        if (plan.added.length === 0 && plan.removed.length === 0) {
+          message.info(t("models.magpieRefreshUnchanged"));
+          return;
+        }
+        const refreshBody = magpieRefreshBody({
+          models: plan.models,
+          savedBaseUrl: provider.base_url,
+          draftBaseUrl,
+          draftApiKey,
+        });
+        const lines = [
+          plan.removed.length > 0 &&
+          plan.added.length === 0 &&
+          plan.models.length === 0
+            ? t("models.magpieRefreshRemoveAll")
+            : "",
+          plan.added.length > 0
+            ? t("models.magpieRefreshAdded", { models: plan.added.join(", ") })
+            : "",
+          plan.removed.length > 0
+            ? t("models.magpieRefreshRemoved", {
+                models: plan.removed.join(", "),
+              })
+            : "",
+          plan.removed.length > 0 ? t("models.magpieRefreshPins") : "",
+          magpieRefreshConnectionChanged(refreshBody)
+            ? t("models.magpieRefreshConnection")
+            : "",
+        ].filter(Boolean);
+        modal.confirm({
+          title: t("models.magpieRefreshTitle"),
+          content: lines.join("\n"),
+          okText: t("common.confirm"),
+          cancelText: t("common.cancel"),
+          onOk: async () => {
+            // Keep the catalog tied to the connection used for its fetch.
+            const body = refreshBody;
+            await request(`${apiPrefix}/${provider.id}`, {
+              method: "PATCH",
+              body: JSON.stringify(body),
+            });
+            setDraftModels(plan.models);
+            const current = form.getFieldsValue();
+            setFormDirty(
+              magpieRefreshLeavesDirty(
+                body,
+                {
+                  display_name: provider.display_name,
+                  base_url: provider.base_url,
+                  note: provider.note,
+                  model: provider.model,
+                  kind: provider.kind,
+                  stream_usage: provider.stream_usage,
+                },
+                {
+                  display_name: current.display_name as string | undefined,
+                  base_url: current.base_url as string | undefined,
+                  api_key: current.api_key as string | undefined,
+                  note: current.note as string | undefined,
+                  model: current.model as string | undefined,
+                  kind: current.kind as string | undefined,
+                  stream_usage: current.stream_usage as boolean | undefined,
+                },
+              ),
+            );
+            message.success(t("models.magpieRefreshSaved"));
+            await onSaved();
+          },
+        });
         return;
       }
       const fetched = result.models ?? [];
@@ -984,7 +1136,10 @@ export function ProviderConfigModal({
         id: m.id,
         name: m.name || m.id,
         enabled: false,
-        input: ["text"],
+        input:
+          provider.purpose === "embedding" || isEmbeddingModel(m)
+            ? ["text"]
+            : inferInputModalities(m.id, m.input),
         thinking: null,
       }));
       setDraftModels((prev) => [...prev, ...added]);
@@ -1001,18 +1156,40 @@ export function ProviderConfigModal({
     }
   };
 
+  const savedDefaultModel = (provider.model ?? "").trim();
+  const defaultModelOptions = useMemo(() => {
+    const source =
+      isOllama || isOnnx
+        ? draftModels.filter((m) => downloadedIds.includes(m.id))
+        : draftModels;
+    const options = source.map((m) => ({
+      value: m.id,
+      label: m.name !== m.id ? `${m.name} (${m.id})` : m.id,
+    }));
+    if (
+      savedDefaultModel &&
+      !options.some((option) => option.value === savedDefaultModel)
+    ) {
+      options.unshift({ value: savedDefaultModel, label: savedDefaultModel });
+    }
+    return options;
+  }, [draftModels, downloadedIds, isOllama, isOnnx, savedDefaultModel]);
+
   return (
     <Drawer
-      title={t("models.configureProviderTitle", { name: provider.name })}
+      title={t("models.configureProviderTitle", {
+        name: providerDisplayName(provider),
+      })}
       open={open}
       onClose={onClose}
       width={640}
+      styles={{ wrapper: { maxWidth: "100vw" } }}
       placement="right"
       destroyOnHidden
       footer={
         <div className={styles.modalFooter}>
           <div className={styles.modalFooterLeft}>
-            {hasApiKey && !isOnnx && (
+            {hasApiKey && !isOnnx && !isCodexOAuth && (
               <Button danger size="small" onClick={handleRevoke}>
                 {t("models.revokeAuthorization")}
               </Button>
@@ -1032,12 +1209,30 @@ export function ProviderConfigModal({
         </div>
       }
     >
+      {isMagpie ? <MagpieServerNotice /> : null}
+      {isCodexOAuth && open && (
+        <div style={{ marginBottom: 16 }}>
+          <CodexOAuthConnect
+            hasBinding={hasApiKey}
+            onSuccess={onSaved}
+            onReadyChange={setCodexReady}
+          />
+        </div>
+      )}
       {/* ===== Provider connection form ===== */}
       <Form
         form={form}
         layout="vertical"
         onValuesChange={() => setFormDirty(true)}
       >
+        <Form.Item
+          name="display_name"
+          label={t("models.displayNameLabel")}
+          extra={t("models.displayNameHint", { name: provider.name })}
+        >
+          <Input placeholder={provider.name} maxLength={100} allowClear />
+        </Form.Item>
+
         <Form.Item
           name="kind"
           label={t("models.kindLabel")}
@@ -1046,12 +1241,16 @@ export function ProviderConfigModal({
           <Input disabled style={{ color: "var(--fn-text-secondary)" }} />
         </Form.Item>
 
-        {!isOnnx && (
+        {!isOnnx && !isCodexOAuth && (
           <>
             <Form.Item
               name="base_url"
               label="Base URL"
-              extra={t("models.baseUrlExtra")}
+              extra={
+                isMagpie
+                  ? t("models.magpieAddressHint")
+                  : t("models.baseUrlExtra")
+              }
             >
               <Input placeholder="https://api.openai.com/v1" />
             </Form.Item>
@@ -1087,13 +1286,7 @@ export function ProviderConfigModal({
                   ? t("models.defaultModelDownloadedOnly")
                   : t("models.defaultModelPlaceholder")
               }
-              options={(isOllama || isOnnx
-                ? draftModels.filter((m) => downloadedIds.includes(m.id))
-                : draftModels
-              ).map((m) => ({
-                value: m.id,
-                label: m.name !== m.id ? `${m.name} (${m.id})` : m.id,
-              }))}
+              options={defaultModelOptions}
               notFoundContent={
                 isOllama || isOnnx
                   ? t("models.defaultModelNeedDownload")
@@ -1117,19 +1310,22 @@ export function ProviderConfigModal({
           size="small"
           icon={<Zap size={12} />}
           loading={testing}
+          disabled={needsOAuth || (isCodexOAuth && !draftModels.length)}
           onClick={handleTest}
         >
           {t("models.testConnection")}
         </Button>
-        <Button
-          size="small"
-          icon={<Download size={12} />}
-          loading={fetchingModels}
-          onClick={() => void handleFetchModels()}
-          style={{ marginLeft: 8 }}
-        >
-          {t("models.fetchModels")}
-        </Button>
+        {!isCodexOAuth && (
+          <Button
+            size="small"
+            icon={<Download size={12} />}
+            loading={fetchingModels}
+            onClick={() => void handleFetchModels()}
+            style={{ marginLeft: 8 }}
+          >
+            {isMagpie ? t("models.magpieRefresh") : t("models.fetchModels")}
+          </Button>
+        )}
         {!isOnnx && provider.kind === "openai" ? <TestStreamHint /> : null}
       </div>
 
@@ -1142,6 +1338,8 @@ export function ProviderConfigModal({
         provider={provider}
         models={draftModels}
         onModelsChange={handleModelsChange}
+        catalogManaged={isCodexOAuth}
+        canTest={isCodexOAuth ? !needsOAuth : undefined}
         apiPrefix={apiPrefix}
         forcePurpose={
           provider.purpose === "embedding" || isOnnx ? "embedding" : undefined

@@ -64,6 +64,11 @@ class ReplaceMembersBody(BaseModel):
     user_ids: list[int] = Field(default_factory=list)
 
 
+class SharingAudienceResponse(BaseModel):
+    user_count: int = Field(description="Enabled accounts that can sign in.")
+    group_count: int = Field(description="User groups, including disabled ones.")
+
+
 def _clean_name(raw: str) -> str:
     name = raw.strip()
     if not name:
@@ -123,7 +128,7 @@ async def catalog_reader(user: User = Depends(current_user)) -> User:
 
 def _avatar_url(server: Any, user_group_id: str) -> str | None:
     return profile_avatar_url(
-        server.services.paths.group_avatars_dir,
+        server.services.avatars("group"),
         user_group_id,
         f"/api/user-groups/{user_group_id}/avatar",
     )
@@ -155,6 +160,21 @@ def _require_group(server: Any, user_group_id: str) -> Any:
     if row is None:
         raise OctopError(ErrorCode.NOT_FOUND, "user group not found")
     return row
+
+
+@router.get("/audience", summary="Counts for the who-can-use picker")
+async def sharing_audience(
+    server: Any = Depends(get_server),
+    _: User = Depends(current_user),
+) -> SharingAudienceResponse:
+    """Enabled-account and user-group counts.
+
+    Any signed-in user may call this. The dashboard hides the picker when
+    there is a single account, and hides the user-group choice when none exist.
+    """
+    users = server.user_manager.list_all(include_disabled=False)
+    groups = server.services.repos.user_group_repo.list_all()
+    return SharingAudienceResponse(user_count=len(users), group_count=len(groups))
 
 
 @router.get("", summary="List user groups")
@@ -206,6 +226,38 @@ async def create_user_group(
     return _public(server, row, member_count=0)
 
 
+def _prune_thread_models_for_users(server: Any, user_ids: list[int] | set[int]) -> None:
+    if not user_ids:
+        return
+    runtime = getattr(server, "app_runtime", None)
+    registry = getattr(runtime, "agent_registry", None)
+    prune = getattr(registry, "prune_thread_models", None)
+    if callable(prune):
+        prune(user_ids=user_ids)
+        return
+    # Also clean persisted DB rows when control-plane tests run without app_runtime.
+    thread_repo = getattr(getattr(server, "services", None), "thread_repo", None)
+    clear_stale = getattr(thread_repo, "clear_stale_model_refs", None)
+    if callable(clear_stale):
+        from octop.infra.agents.providers.turn_access import (  # noqa: PLC0415
+            canonicalize_model_ref_for_grants,
+        )
+        from octop.infra.users.groups import model_ref_allowed  # noqa: PLC0415
+
+        repos = server.services.repos
+        user_repo = getattr(repos, "user_repo", None)
+
+        def _valid(uid: int, ref: str) -> bool:
+            if uid <= 0:
+                return False
+            user = user_repo.get(uid) if user_repo is not None else None
+            is_admin = bool(user is not None and user.role == "admin")
+            canonical = canonicalize_model_ref_for_grants(repos, ref)
+            return model_ref_allowed(repos, user_id=uid, is_admin=is_admin, model_ref=canonical)
+
+        clear_stale(is_valid=_valid, user_ids=user_ids)
+
+
 @router.patch("/{user_group_id}", summary="Rename a user group")
 async def update_user_group(
     user_group_id: str,
@@ -235,6 +287,8 @@ async def update_user_group(
         raise
     row = _require_group(server, user_group_id)
     member_ids = server.services.repos.user_group_member_repo.user_ids_for_group(user_group_id)
+    if "enabled" in fields:
+        _prune_thread_models_for_users(server, member_ids)
     return _public(server, row, member_count=len(member_ids), member_ids=member_ids)
 
 
@@ -244,9 +298,11 @@ async def delete_user_group(
     server: Any = Depends(get_server),
     _: User = Depends(require_permission("user_groups")),
 ) -> None:
+    member_ids = server.services.repos.user_group_member_repo.user_ids_for_group(user_group_id)
     if not server.services.repos.user_group_repo.delete(user_group_id):
         raise OctopError(ErrorCode.NOT_FOUND, "user group not found")
-    delete_profile_avatar(server.services.paths.group_avatars_dir, user_group_id)
+    delete_profile_avatar(server.services.avatars("group"), user_group_id)
+    _prune_thread_models_for_users(server, member_ids)
 
 
 @router.get("/{user_group_id}/members", summary="List members of a user group")
@@ -278,7 +334,13 @@ async def replace_members(
             raise OctopError(ErrorCode.NOT_FOUND, f"user {user_id} not found")
         seen.add(user_id)
         user_ids.append(user_id)
+    previous_ids = set(
+        server.services.repos.user_group_member_repo.user_ids_for_group(user_group_id)
+    )
     server.services.repos.user_group_member_repo.replace(user_group_id, user_ids)
+    removed_ids = previous_ids - set(user_ids)
+    if removed_ids:
+        _prune_thread_models_for_users(server, removed_ids)
     return {"user_ids": user_ids}
 
 
@@ -291,7 +353,7 @@ async def upload_group_avatar(
 ) -> dict[str, str | None]:
     _require_group(server, user_group_id)
     write_profile_avatar(
-        server.services.paths.group_avatars_dir,
+        server.services.avatars("group"),
         user_group_id,
         await file.read(),
     )
@@ -305,7 +367,7 @@ async def get_group_avatar(
     _: User = Depends(catalog_reader),
 ) -> Any:
     _require_group(server, user_group_id)
-    return avatar_response(server.services.paths.group_avatars_dir, user_group_id)
+    return avatar_response(server.services.avatars("group"), user_group_id)
 
 
 @router.delete(
@@ -319,4 +381,4 @@ async def delete_group_avatar(
     _: User = Depends(require_permission("user_groups")),
 ) -> None:
     _require_group(server, user_group_id)
-    delete_profile_avatar(server.services.paths.group_avatars_dir, user_group_id)
+    delete_profile_avatar(server.services.avatars("group"), user_group_id)

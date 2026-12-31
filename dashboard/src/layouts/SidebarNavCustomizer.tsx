@@ -7,6 +7,7 @@ import { apiErrorMessage } from "../utils/apiError";
 import { preferencesApi } from "../api/modules/preferences";
 import {
   builtinNavGroupLabelKey,
+  navItemLabel,
   type NavItem,
   type NavSection,
 } from "./sidebarNav";
@@ -137,7 +138,7 @@ export default function SidebarNavCustomizer({
       title={t("nav.customizeTitle")}
       open={open}
       onClose={onClose}
-      width={420}
+      width={520}
       destroyOnClose
       extra={
         <Button icon={<Plus size={14} />} onClick={addGroup}>
@@ -342,7 +343,7 @@ function ItemList({
               <GripVertical size={14} />
             </span>
             <span className={styles.itemIcon}>{item.icon}</span>
-            <span className={styles.itemLabel}>{t(item.labelKey)}</span>
+            <span className={styles.itemLabel}>{navItemLabel(item, t)}</span>
             <Button
               type="text"
               size="small"

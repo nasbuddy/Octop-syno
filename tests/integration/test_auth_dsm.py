@@ -14,7 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from octop.api.middleware.dsm_auth import DsmAuthMiddleware
 from octop.infra.auth import dsm
-from octop.infra.auth.tokens import decode_token, sign_token
+from octop.infra.auth.tokens import PURPOSE_ACCESS, decode_token, sign_token
 from octop.infra.errors import ErrorCode, OctopError
 from tests.support.app import octop_client, write_octop_config
 from tests.support.http import ASGIWebSocketSession
@@ -436,6 +436,7 @@ async def test_dsm_rejects_regular_jwt_and_forged_identity_headers(dsm_env):
         sub=me["id"],
         uname="alice",
         role="admin",
+        purpose=PURPOSE_ACCESS,
     )
     forged = {**auth, "Authorization": f"Bearer {token}", "X-Remote-User": "alice"}
     assert (await client.get("/api/auth/me", headers=forged)).status_code == 401
@@ -459,6 +460,7 @@ async def test_dsm_rejects_unstripped_proxy_prefix(dsm_env, regular_jwt):
             sub=payload["sub"],
             uname=payload["uname"],
             role=payload["role"],
+            purpose=PURPOSE_ACCESS,
         )
         headers["Authorization"] = f"Bearer {token}"
     for method, path in (
@@ -536,6 +538,7 @@ async def test_dsm_renewed_token_keeps_session_binding(dsm_env):
         sub=payload["sub"],
         uname=payload["uname"],
         role=payload["role"],
+        purpose=PURPOSE_ACCESS,
         ttl_seconds=30,
         dsm_session=payload["dsm_session"],
     )

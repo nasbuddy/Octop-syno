@@ -12,6 +12,7 @@ import {
 import { Spin, Button } from "antd";
 import { Virtuoso, type Components, type VirtuosoHandle } from "react-virtuoso";
 import { useTranslation } from "react-i18next";
+import cx from "classnames";
 import type { HitlDecisionHandler } from "../../../api/types/hitl";
 import type { ChatMessage } from "../hooks/useChat";
 import type { ComposerTagLookups } from "./UserMessageComposerTags";
@@ -68,9 +69,7 @@ const VirtuosoList = forwardRef<HTMLDivElement, VirtuosoListProps>(
         ref={ref}
         {...props}
         style={style}
-        className={[styles.messageListInner, className]
-          .filter(Boolean)
-          .join(" ")}
+        className={cx(styles.messageListInner, className)}
       >
         {children}
       </div>
@@ -120,6 +119,8 @@ interface MessageListProps {
   compactProcess?: boolean;
   /** Notify chat chrome when the in-thread turn rail is shown (for gutter align). */
   onTurnRailVisibilityChange?: (visible: boolean) => void;
+  /** Optional inline turn status notice rendered below the last message. */
+  turnStatusNotice?: ReactNode;
 }
 
 interface GroupRenderContext {
@@ -157,6 +158,7 @@ function renderMessageGroup(
     ctx.onOpenBrowser && groupIndex === ctx.lastBrowserGroupIndex
       ? ctx.onOpenBrowser
       : undefined;
+  const afterLatestUser = groupIndex > ctx.lastUserGroupIndex;
   const isTurnInProgress = isLiveAssistantTurn({
     isStreaming: Boolean(ctx.isStreaming),
     groupIndex,
@@ -179,6 +181,7 @@ function renderMessageGroup(
             messages={[msg]}
             agentId={ctx.agentId}
             isTurnInProgress={isTurnInProgress}
+            afterLatestUser={afterLatestUser}
             liveSpeakers={ctx.liveSpeakers}
             onRegenerate={ctx.onRegenerate}
             onDisableStreamUsage={ctx.onDisableStreamUsage}
@@ -235,6 +238,7 @@ function renderMessageGroup(
         messages={group.messages}
         agentId={ctx.agentId}
         isTurnInProgress={isTurnInProgress}
+        afterLatestUser={afterLatestUser}
         liveSpeakers={ctx.liveSpeakers}
         onRegenerate={ctx.onRegenerate}
         onDisableStreamUsage={ctx.onDisableStreamUsage}
@@ -286,6 +290,7 @@ export default function MessageList(props: MessageListProps) {
     shellCommandDisabledTitle,
     compactProcess,
     onTurnRailVisibilityChange,
+    turnStatusNotice,
   } = props;
 
   const { t } = useTranslation();
@@ -322,6 +327,11 @@ export default function MessageList(props: MessageListProps) {
 
   const lastMsg = messages[messages.length - 1];
   const hasLiveSpeakers = liveSpeakers.length > 0;
+  const hostId = (agentId || "").trim();
+  const membersLive = liveSpeakers.some((id) => {
+    const key = id.trim();
+    return Boolean(key) && key !== hostId;
+  });
   const awaitingVisibleReply = useMemo(
     () => awaitingVisibleAssistantReply(messages),
     [messages],
@@ -335,16 +345,45 @@ export default function MessageList(props: MessageListProps) {
     loading: Boolean(loading),
     lastMessageRole: lastMsg?.role,
     hasLiveSpeakers,
+    membersLive,
     awaitingVisibleReply,
   });
   const liveSpeakerNames = useMemo(
     () =>
-      resolveLiveSpeakerNames(liveSpeakers, agents, {
-        hostId: activeAgent?.agent_id,
-        hostName: activeAgent?.name,
-        limit: 2,
-      }),
-    [liveSpeakers, agents, activeAgent?.agent_id, activeAgent?.name],
+      resolveLiveSpeakerNames(
+        membersLive
+          ? liveSpeakers.filter((id) => {
+              const key = id.trim();
+              return Boolean(key) && key !== hostId;
+            })
+          : liveSpeakers,
+        [
+          ...agents,
+          ...(activeAgent?.members ?? [])
+            .filter(
+              (member) =>
+                !agents.some((item) => item.agent_id === member.agent_id),
+            )
+            .map((member) => ({
+              agent_id: member.agent_id,
+              name: member.name,
+            })),
+        ],
+        {
+          hostId: activeAgent?.agent_id,
+          hostName: activeAgent?.name,
+          limit: 2,
+        },
+      ),
+    [
+      liveSpeakers,
+      membersLive,
+      hostId,
+      agents,
+      activeAgent?.agent_id,
+      activeAgent?.name,
+      activeAgent?.members,
+    ],
   );
 
   const stableSessionKey = sessionKey || "__default__";
@@ -817,6 +856,7 @@ export default function MessageList(props: MessageListProps) {
             />
           </div>
         )}
+        {turnStatusNotice}
         {refreshFooter}
       </>
     ),
@@ -827,11 +867,13 @@ export default function MessageList(props: MessageListProps) {
       generatingMembersOnly,
       liveSpeakerNames,
       agentId,
+      turnStatusNotice,
       refreshFooter,
     ],
   );
 
-  const hasFooter = showGenerating || Boolean(refreshFooter);
+  const hasFooter =
+    showGenerating || Boolean(turnStatusNotice) || Boolean(refreshFooter);
 
   const virtuosoContext = useMemo<VirtuosoListContext>(
     () => ({

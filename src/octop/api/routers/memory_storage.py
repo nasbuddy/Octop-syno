@@ -73,6 +73,17 @@ class StorageInspection(BaseModel):
     wal_size: int | None = None
     reclaimable_bytes: int | None = None
     auto_vacuum_enabled: bool | None = None
+    checkpoint_retention_enabled: bool | None = None
+    checkpoint_keep_last: int | None = None
+    checkpoint_keep_days: int | None = None
+    checkpoint_backup_before_prune: Literal["first", "always", "off"] | None = Field(
+        default=None, description="Configured backup mode for scheduled SQLite checkpoint pruning."
+    )
+    checkpoint_backup_keep_days: int | None = Field(
+        default=None,
+        description="Days to keep a pre-prune SQLite backup. Zero disables expiration.",
+    )
+    checkpoint_vacuum_recommended: bool | None = None
     page_size: int | None = None
     total_pages: int | None = None
     freelist_pages: int | None = None
@@ -189,6 +200,7 @@ async def restore(
 
     row = require_agent_owner_row(agent_id, user=user, as_user=None, server=server)
     try:
+        await server.app_runtime.agent_registry.ensure_expert_runtime(agent_id)
         result = server.app_runtime.agent_registry.memory_slim.start_restore(
             agent_id, row.user_id or 0, body.backup_id, locale=resolve_request_locale(request)
         )
@@ -247,6 +259,7 @@ async def start_maintenance(
 ) -> Any:
     row = require_agent_owner_row(agent_id, user=user, as_user=None, server=server)
     try:
+        await server.app_runtime.agent_registry.ensure_expert_runtime(agent_id)
         return server.app_runtime.agent_registry.memory_slim.start_current(
             agent_id, row.user_id or 0, locale=resolve_request_locale(request)
         )

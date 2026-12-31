@@ -5,6 +5,7 @@ import { message } from "@/utils/antdMessage";
 import { MinusCircle, PanelLeftOpen, Plus, Upload } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { FormInstance } from "antd";
+import cx from "classnames";
 import EmojiPicker from "../../../../components/EmojiPicker";
 import Markdown from "../../../../components/Markdown/LazyMarkdown";
 import { TextAssistBar } from "../../../../components/TextAssistBar";
@@ -22,6 +23,7 @@ import {
 import FileViewer from "../../Workspace/components/FileViewer";
 import { getDocKind } from "../../Workspace/utils/docKind";
 import { getMediaKind } from "../../Workspace/utils/mediaKind";
+import { getModelKind } from "../../Workspace/utils/modelKind";
 import { packageSkillRelativePath, SkillFileTree } from "./SkillFileTree";
 import styles from "./SkillDrawer.module.less";
 
@@ -439,7 +441,11 @@ export function SkillDrawer({
       return;
     }
     if (!agentId && !packageId) return;
-    if (getMediaKind(selectedFilePath) || getDocKind(selectedFilePath)) {
+    if (
+      getMediaKind(selectedFilePath) ||
+      getDocKind(selectedFilePath) ||
+      getModelKind(selectedFilePath)
+    ) {
       setSiblingContent("");
       setSiblingLoading(false);
       return;
@@ -879,7 +885,9 @@ export function SkillDrawer({
     selectedFilePath?.split("/").filter(Boolean).pop() ?? "";
   const siblingUsesRichPreview = Boolean(
     selectedFilePath &&
-      (getMediaKind(selectedFilePath) || getDocKind(selectedFilePath)),
+      (getMediaKind(selectedFilePath) ||
+        getDocKind(selectedFilePath) ||
+        getModelKind(selectedFilePath)),
   );
   const packageSiblingFetchUrl =
     packageId && editingSkill && selectedFilePath
@@ -1031,11 +1039,10 @@ export function SkillDrawer({
             />
           ) : null}
           <div
-            className={`${styles.mainPane} ${
-              showFileTree && fileTreeCollapsed
-                ? styles.mainPaneTreeCollapsed
-                : ""
-            }`}
+            className={cx(
+              styles.mainPane,
+              showFileTree && fileTreeCollapsed && styles.mainPaneTreeCollapsed,
+            )}
           >
             {showFileTree && fileTreeCollapsed ? (
               <Tooltip title={t("skills.fileTreeShow")}>

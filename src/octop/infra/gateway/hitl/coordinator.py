@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -15,9 +15,11 @@ from octop.infra.agents.security.hitl_session import (
     HitlSessionPolicy,
     HitlSessionPolicyStore,
 )
+from octop.infra.gateway.hitl.approval_prompt import parse_prompt_request_id
 from octop.infra.gateway.hitl.format import (
     extract_questions,
     format_ask_card,
+    format_hitl_card,
     is_ask_action_requests,
     parse_action_requests,
     parse_ask_reply,
@@ -29,6 +31,7 @@ from octop.infra.gateway.process.usage_record import UsageTracker
 from octop.infra.gateway.slash.ctx import ensure_thread_id
 from octop.infra.gateway.slash.formatting import markdown_bullets
 from octop.infra.utils.locale import Locale, normalize_locale
+from octop.infra.utils.stream_close import close_event_stream
 
 if TYPE_CHECKING:
     from octop.infra.agents.manager import AgentManager
@@ -37,6 +40,21 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 ApprovalSticky = Literal["once", "tool", "all"]
+
+
+def split_approve_command(arg: str) -> tuple[str, ApprovalSticky]:
+    """Split ``/approve <id> tool|all`` into the pending id and the bypass."""
+    parts = arg.split()
+    if len(parts) >= 2:
+        pending = " ".join(parts[:-1])
+        suffix = parts[-1]
+        if suffix == "tool":
+            return pending, "tool"
+        if suffix == "all":
+            return pending, "all"
+        if suffix == "once":
+            return pending, "once"
+    return arg.strip(), "once"
 
 
 @dataclass(frozen=True)
@@ -72,6 +90,27 @@ class HitlAnswerOutcome:
     awaiting_more: bool = False
 
 
+# Marker carried in the description of tool-guard approvals (see
+# ``octop_harness.security.tool_guard.engine.format_block_message``). Security
+# approvals must never be auto-approved by a per-session "allow all" choice:
+# one click would otherwise disable the command guard for the rest of the chat.
+_TOOL_GUARD_MARKERS = ("command guard", "command-guard", "命令护栏")
+
+
+def _is_tool_guard_request(request: dict[str, Any]) -> bool:
+    """True when this HITL request comes from the command guard, not a tool gate."""
+    actions = request.get("action_requests")
+    if not isinstance(actions, list):
+        return False
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        description = str(action.get("description") or "").lower()
+        if any(marker in description for marker in _TOOL_GUARD_MARKERS):
+            return True
+    return False
+
+
 def _action_allows_approve(request: dict[str, Any], name: str) -> bool:
     """True when this tool's review config accepts an ``approve`` decision."""
     configs = request.get("review_configs")
@@ -100,11 +139,15 @@ def approve_decisions_if_allowed(
     """
     if chunk.get("type") != "hitl_required":
         return None
+    allows_action = getattr(policies, "allows_action", None)
     allows = getattr(policies, "allows", None)
-    if not callable(allows):
+    if not callable(allows_action) and not callable(allows):
         return None
     request = chunk.get("request")
     if not isinstance(request, dict):
+        return None
+    # Security-gated tool calls always go to the human, even in an allow-all chat.
+    if _is_tool_guard_request(request):
         return None
     actions = request.get("action_requests")
     if not isinstance(actions, list) or not actions:
@@ -114,7 +157,13 @@ def approve_decisions_if_allowed(
         if not isinstance(action, dict):
             return None
         name = action.get("name")
-        if not isinstance(name, str) or not allows(thread_id, name):
+        if not isinstance(name, str):
+            return None
+        if callable(allows_action):
+            allowed = allows_action(thread_id, action)
+        else:
+            allowed = allows(thread_id, name)  # type: ignore[misc]
+        if not allowed:
             return None
         if not _action_allows_approve(request, name):
             return None
@@ -143,16 +192,19 @@ async def iter_with_session_auto_approve(
         held = None
         decisions = None
         try:
-            async for chunk in source:
-                if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
-                    allowed = approve_decisions_if_allowed(policies, thread_id, chunk)
-                    if allowed is not None:
-                        held = chunk
-                        decisions = [dict(item) for item in allowed]
-                        continue
-                    held = None
-                    decisions = None
-                yield chunk
+            try:
+                async for chunk in source:
+                    if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                        allowed = approve_decisions_if_allowed(policies, thread_id, chunk)
+                        if allowed is not None:
+                            held = chunk
+                            decisions = [dict(item) for item in allowed]
+                            continue
+                        held = None
+                        decisions = None
+                    yield chunk
+            finally:
+                await close_event_stream(source)
         except Exception:
             card = held if held is not None else carried
             if card is None:
@@ -179,7 +231,7 @@ def pending_hitl_payload(
     *,
     thread_id: str,
     agent_id: str,
-    user_id: int,
+    user_id: int | None,
 ) -> dict[str, Any] | None:
     record = store.resolve_pending_for_thread(
         thread_id,
@@ -238,6 +290,74 @@ class HitlChannelCoordinator:
     ) -> None:
         self._store = store or HitlPendingStore()
         self.session_policies = session_policies or HitlSessionPolicyStore()
+        self._resume_handoff: Callable[[str, list[dict[str, Any]]], bool] | None = None
+        self._native_approval_sender: Callable[[HitlPendingRecord], Awaitable[bool]] | None = None
+
+    def set_resume_handoff(
+        self,
+        handoff: Callable[[str, list[dict[str, Any]]], bool] | None,
+    ) -> None:
+        """Let a scheduled run resume itself instead of the inbound handler."""
+        self._resume_handoff = handoff
+
+    def set_native_approval_sender(
+        self,
+        sender: Callable[[HitlPendingRecord], Awaitable[bool]] | None,
+    ) -> None:
+        """Route a pause to the channel's native approval card when it has one."""
+        self._native_approval_sender = sender
+
+    async def send_native_approval(self, record: HitlPendingRecord) -> bool:
+        """True when a native card was sent and the text card can be skipped."""
+        sender = self._native_approval_sender
+        if sender is None:
+            return False
+        try:
+            return bool(await sender(record))
+        except Exception:
+            _log.exception("native approval card failed pending=%s", record.pending_id)
+            return False
+
+    async def present_pending(
+        self,
+        record: HitlPendingRecord,
+        *,
+        locale: str | Locale,
+        next_card_text: str | None = None,
+    ) -> MessageEvent | None:
+        """Single presentation entry for approvals, question 1, and follow-up questions.
+
+        Returns ``None`` when the channel already delivered the prompt natively
+        (or via its own text fallback), or a ``MessageEvent`` for text-only
+        surfaces (dashboard / CLI / channels without ``request_approval``).
+        """
+        lang = normalize_locale(str(locale))
+        if await self.send_native_approval(record):
+            return None
+        if next_card_text is not None:
+            return MessageEvent.text(
+                f"{tr('ask.answer_recorded', lang)}\n\n{next_card_text}",
+                metadata={"octop_hitl_pending_id": record.pending_id},
+            )
+        card = format_hitl_card(
+            record.action_requests,
+            pending_id=record.pending_id,
+            locale=lang,
+        )
+        return MessageEvent.text(
+            card,
+            metadata={"octop_hitl_pending_id": record.pending_id},
+        )
+
+    def try_handoff(self, pending_id: str, decisions: list[dict[str, Any]]) -> bool:
+        handoff = self._resume_handoff
+        if handoff is None:
+            return False
+        try:
+            return bool(handoff(pending_id, decisions))
+        except Exception:
+            _log.exception("scheduled-run approval handoff failed pending=%s", pending_id)
+            return False
 
     @property
     def store(self) -> HitlPendingStore:
@@ -258,12 +378,36 @@ class HitlChannelCoordinator:
             return None
         return record
 
+    def numeric_approval_command(
+        self,
+        text: str | None,
+        session_key: str,
+        *,
+        agent_id: str,
+        user_id: int,
+    ) -> str | None:
+        """Turn a numbered text fallback choice into a normal HITL command."""
+        token = (text or "").strip().rstrip(".)。、")
+        if token not in {"1", "2", "3", "4"}:
+            return None
+        record = self.owned_tool_approval(session_key, agent_id=agent_id, user_id=user_id)
+        if record is None:
+            return None
+        if token == "1":
+            return f"/approve {record.pending_id}"
+        if token == "2":
+            return f"/approve {record.pending_id} tool"
+        if token == "3":
+            return f"/approve {record.pending_id} all"
+        return "/reject"
+
     def register_from_request(
         self,
         raw_request: dict[str, Any],
         *,
         ctx: HitlStreamContext,
         resume_agent_id: str | None = None,
+        resume_thread_id: str | None = None,
     ) -> HitlPendingRecord:
         return self._store.register(
             thread_id=ctx.thread_id,
@@ -274,6 +418,7 @@ class HitlChannelCoordinator:
             action_requests=parse_action_requests(raw_request),
             review_configs=parse_review_configs(raw_request),
             resume_agent_id=resume_agent_id,
+            resume_thread_id=resume_thread_id,
         )
 
     @staticmethod
@@ -326,17 +471,37 @@ class HitlChannelCoordinator:
             user_id=user_id,
         )
 
+    def expire_pending_for_session(
+        self,
+        session_key: str,
+        *,
+        agent_id: str,
+        user_id: int | None = None,
+    ) -> None:
+        """Expire open pauses for an IM session (e.g. ``/new``, ``/stop``, ``/cancel``)."""
+        self._store.expire_pending_for_session(
+            session_key,
+            agent_id=agent_id,
+            user_id=user_id,
+        )
+
     def resolve_ask_pending(
         self,
         session_key: str,
         *,
         agent_id: str,
         user_id: int,
+        thread_id: str | None = None,
     ) -> HitlPendingRecord | None:
         """Return the open ``ask_user_question`` pause this user may answer.
 
         Returns ``None`` for approval pauses (those keep using ``/approve``) and
         for questions addressed to a different user in the same group chat.
+
+        When *thread_id* is set (dashboard turns always stamp it), the pause must
+        belong to that thread. Dashboard sessions share one ``session_key`` per
+        agent+user across many threads; without this guard a new chat's message
+        would answer an ask still open on another thread.
         """
         record = self._store.resolve_for_session(session_key, agent_id=agent_id)
         if record is None or record.status != "pending":
@@ -345,7 +510,43 @@ class HitlChannelCoordinator:
             return None
         if not is_ask_action_requests(record.action_requests):
             return None
+        inbound = (thread_id or "").strip()
+        if inbound:
+            room_match = record.thread_id == inbound
+            member_match = bool(record.resume_thread_id) and record.resume_thread_id == inbound
+            if not room_match and not member_match:
+                return None
         return record
+
+    def resolve_ask_card_callback(
+        self,
+        session_key: str,
+        *,
+        request_id: str,
+        agent_id: str,
+        user_id: int,
+        thread_id: str | None = None,
+    ) -> tuple[HitlPendingRecord | None, bool]:
+        """Match a native question-card click against the active pending step.
+
+        Returns ``(record, stale)``. When ``stale`` is True, the clicked card
+        belongs to an expired, superseded, or out-of-order question and must
+        not be forwarded to the model as a regular chat turn.
+        """
+        target_pending_id, target_index = parse_prompt_request_id(request_id)
+        if not target_pending_id:
+            return None, True
+        record = self.resolve_ask_pending(
+            session_key,
+            agent_id=agent_id,
+            user_id=user_id,
+            thread_id=thread_id,
+        )
+        if record is None:
+            return None, True
+        if record.pending_id != target_pending_id or record.ask_question_index != target_index:
+            return None, True
+        return record, False
 
     @staticmethod
     def build_answer_decisions(
@@ -439,6 +640,7 @@ class HitlChannelCoordinator:
         projection_state: Any | None = None,
         outcome: HitlAnswerOutcome | None = None,
         member_hitl: Callable[[str, list[dict[str, Any]]], bool] | None = None,
+        chunk_observer: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> AsyncIterator[MessageEvent]:
         """Collect one IM answer and resume only after the final question."""
         from octop.infra.gateway.process.stream_project import (
@@ -451,7 +653,14 @@ class HitlChannelCoordinator:
         if next_card is not None:
             if outcome is not None:
                 outcome.awaiting_more = True
-            yield MessageEvent.text(f"{tr('ask.answer_recorded', lang)}\n\n{next_card}")
+            latest = self._store.get(record.pending_id) or record
+            fallback_event = await self.present_pending(
+                latest,
+                locale=lang,
+                next_card_text=next_card,
+            )
+            if fallback_event is not None:
+                yield fallback_event
             return
         if resume_message is None:
             yield MessageEvent.error_event(tr("hitl.expired", lang))
@@ -482,23 +691,33 @@ class HitlChannelCoordinator:
         # Resolve before streaming: a follow-up question registered mid-stream
         # must not be clobbered by a late mark_resolved on the old record.
         self._store.mark_resolved(record.pending_id, "approved")
+        if self.try_handoff(record.pending_id, decisions):
+            yield MessageEvent.text(tr("hitl.approved_ack", lang))
+            return
+        resume_stream = project_resume_stream(
+            agent_manager,
+            record.agent_id,
+            record.thread_id,
+            decisions,
+            usage_tracker=usage_tracker or UsageTracker(),
+            history_tracker=history_tracker,
+            locale=lang,
+            projection_state=state,
+            hitl_coordinator=self,
+            hitl_ctx=hitl_ctx,
+            chunk_observer=chunk_observer,
+        )
         try:
-            async for ev in project_resume_stream(
-                agent_manager,
-                record.agent_id,
-                record.thread_id,
-                decisions,
-                usage_tracker=usage_tracker or UsageTracker(),
-                history_tracker=history_tracker,
-                locale=lang,
-                projection_state=state,
-                hitl_coordinator=self,
-                hitl_ctx=hitl_ctx,
-            ):
+            async for ev in resume_stream:
                 yield ev
         except Exception as exc:
+            from octop.infra.gateway.process.processor import discard_agent_file_changes
+
+            discard_agent_file_changes(agent_manager, record.agent_id, record.thread_id)
             yield MessageEvent.error_event(tr("hitl.resume_failed", lang, error=str(exc)))
             return
+        finally:
+            await close_event_stream(resume_stream)
         if outcome is not None:
             outcome.completed_turn = True
 
@@ -511,9 +730,9 @@ class HitlChannelCoordinator:
         locale: str,
         usage_tracker: UsageTracker | None = None,
         outcome: HitlSlashOutcome | None = None,
-        history_factory: Any | None = None,
         history_finalize: Any | None = None,
         member_hitl: Callable[[str, list[dict[str, Any]]], bool] | None = None,
+        chunk_observer: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> AsyncIterator[MessageEvent]:
         lang = normalize_locale(locale)
         if cmd.name == "pending":
@@ -522,18 +741,22 @@ class HitlChannelCoordinator:
             return
 
         yield MessageEvent.typing()
+        approve = cmd.name == "approve"
+        pending_arg, sticky = (
+            split_approve_command(cmd.args) if approve else (cmd.args.strip(), "once")
+        )
         async for ev in self._iter_approval_decision(
             ctx,
             agent_manager=agent_manager,
             lang=lang,
-            approve=cmd.name == "approve",
-            arg=cmd.args.strip(),
-            sticky="once",
+            approve=approve,
+            arg=pending_arg,
+            sticky=sticky,
             usage_tracker=usage_tracker,
             outcome=outcome,
-            history_factory=history_factory,
             history_finalize=history_finalize,
             member_hitl=member_hitl,
+            chunk_observer=chunk_observer,
         ):
             yield ev
 
@@ -546,9 +769,9 @@ class HitlChannelCoordinator:
         locale: str,
         usage_tracker: UsageTracker | None = None,
         outcome: HitlSlashOutcome | None = None,
-        history_factory: Any | None = None,
         history_finalize: Any | None = None,
         member_hitl: Callable[[str, list[dict[str, Any]]], bool] | None = None,
+        chunk_observer: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> AsyncIterator[MessageEvent]:
         """Decide the latest pending tool approval from a whole-message phrase."""
         lang = normalize_locale(locale)
@@ -569,9 +792,9 @@ class HitlChannelCoordinator:
             sticky=sticky,
             usage_tracker=usage_tracker,
             outcome=outcome,
-            history_factory=history_factory,
             history_finalize=history_finalize,
             member_hitl=member_hitl,
+            chunk_observer=chunk_observer,
         ):
             yield ev
 
@@ -586,9 +809,9 @@ class HitlChannelCoordinator:
         sticky: ApprovalSticky,
         usage_tracker: UsageTracker | None,
         outcome: HitlSlashOutcome | None,
-        history_factory: Any | None,
         history_finalize: Any | None,
         member_hitl: Callable[[str, list[dict[str, Any]]], bool] | None,
+        chunk_observer: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> AsyncIterator[MessageEvent]:
         record = self._resolve_slash_record(ctx, approve=approve, arg=arg, lang=lang)
         if isinstance(record, MessageEvent):
@@ -607,6 +830,10 @@ class HitlChannelCoordinator:
         stamps: list[_StickyStamp] = []
         if record is not None and approve and sticky != "once":
             effective, stamps = self._apply_sticky(record, sticky)
+        if record is not None and self.try_handoff(record.pending_id, decisions):
+            self._store.mark_resolved(record.pending_id, "approved" if approve else "rejected")
+            yield MessageEvent.text(self._decision_ack(lang, approve=approve, sticky=effective))
+            return
         if record is not None:
             handed = self.hand_member_pause(
                 record,
@@ -635,12 +862,9 @@ class HitlChannelCoordinator:
             StreamProjectionState,
             project_resume_stream,
         )
+        from octop.infra.history.projection import TurnHistoryTracker
 
-        history_tracker = (
-            await history_factory(ctx.agent_id, thread_id, {}, resume=True)
-            if history_factory
-            else None
-        )
+        history_tracker = TurnHistoryTracker.from_request({}) if history_finalize else None
         tracker = usage_tracker or UsageTracker()
         projection_state = StreamProjectionState()
         history_completed = False
@@ -650,7 +874,7 @@ class HitlChannelCoordinator:
             "approved" if approve else "rejected"
         )
         try:
-            async for ev in project_resume_stream(
+            resume_stream = project_resume_stream(
                 agent_manager,
                 ctx.agent_id,
                 thread_id,
@@ -661,16 +885,28 @@ class HitlChannelCoordinator:
                 projection_state=projection_state,
                 hitl_coordinator=self,
                 hitl_ctx=hitl_ctx,
-            ):
-                if record is not None and not ack_sent:
-                    yield MessageEvent.text(
-                        self._decision_ack(lang, approve=approve, sticky=effective)
-                    )
-                    ack_sent = True
-                had_output = True
-                yield ev
-            history_completed = True
+                chunk_observer=(
+                    (lambda chunk: chunk_observer(thread_id, chunk))
+                    if chunk_observer is not None
+                    else None
+                ),
+            )
+            try:
+                async for ev in resume_stream:
+                    if record is not None and not ack_sent:
+                        yield MessageEvent.text(
+                            self._decision_ack(lang, approve=approve, sticky=effective)
+                        )
+                        ack_sent = True
+                    had_output = True
+                    yield ev
+                history_completed = True
+            finally:
+                await close_event_stream(resume_stream)
         except Exception as exc:
+            from octop.infra.gateway.process.processor import discard_agent_file_changes
+
+            discard_agent_file_changes(agent_manager, ctx.agent_id, thread_id)
             self._restore_sticky(stamps)
             if record is None and not had_output:
                 yield MessageEvent.text(tr("hitl.none_pending", lang))
@@ -711,12 +947,29 @@ class HitlChannelCoordinator:
         for stamp in stamps:
             self.session_policies.compare_set(stamp.thread_id, stamp.previous, stamp.revision)
 
-    @staticmethod
-    def _sticky_thread_ids(record: HitlPendingRecord) -> list[str]:
+    def _sticky_thread_ids(self, record: HitlPendingRecord) -> list[str]:
         thread_ids: list[str] = []
-        for thread_id in (record.thread_id, record.resume_thread_id):
-            if isinstance(thread_id, str) and thread_id.strip() and thread_id not in thread_ids:
-                thread_ids.append(thread_id.strip())
+        room_id = record.thread_id.strip() if isinstance(record.thread_id, str) else ""
+        has_saved = getattr(self.session_policies, "has_saved_policy", None)
+        for raw_thread_id in (record.thread_id, record.resume_thread_id):
+            if not isinstance(raw_thread_id, str):
+                continue
+            thread_id = raw_thread_id.strip()
+            if not thread_id or thread_id in thread_ids:
+                continue
+            # A member thread that only inherits the room policy must not get
+            # a copied rollback target. Copying it would restore an explicit
+            # ask after a failed delivery and split it from the room.
+            room, sep, member = thread_id.partition("~")
+            if (
+                sep
+                and member
+                and room == room_id
+                and callable(has_saved)
+                and not has_saved(thread_id)
+            ):
+                continue
+            thread_ids.append(thread_id)
         return thread_ids
 
     def _apply_sticky(

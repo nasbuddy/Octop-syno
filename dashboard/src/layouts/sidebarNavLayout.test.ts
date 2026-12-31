@@ -128,6 +128,7 @@ describe("sidebarNavLayout", () => {
         { key: "admin-users", group: "admin" },
         { key: "channels", group: "settings" },
         { key: "personalization", group: "settings" },
+        { key: "tokens", group: "settings" },
       ],
     });
     const shown = [
@@ -139,9 +140,10 @@ describe("sidebarNavLayout", () => {
     expect(shown).not.toContain("channels");
     expect(shown).toContain("chat");
     expect(shown).not.toContain("personalization");
+    expect(shown).not.toContain("tokens");
     expect(
       visibleEditorGroups(editor, sections).map((group) => group.id),
-    ).toEqual(["settings", "c_aabbccdd"]);
+    ).toEqual(["c_aabbccdd"]);
   });
 
   it("keeps a new empty group only in the editor", () => {
@@ -153,5 +155,42 @@ describe("sidebarNavLayout", () => {
     expect(editor.groups.at(-1)?.name).toBe("常用");
     const applied = sectionsFromLayout(catalog(), layoutFromEditor(editor));
     expect(applied.some((section) => section.id === "c_aabbccdd")).toBe(false);
+  });
+
+  it("places newly installed plugin apps into the apps group unless explicitly hidden", () => {
+    const sectionsWithApps = buildNavSections(adminUser, {
+      mobileEnabled: true,
+      pluginApps: [
+        {
+          key: "app:suite:kanban",
+          permission: "plugin_app:suite:kanban",
+          plugin_id: "suite",
+          app_id: "kanban",
+          name: "Kanban",
+          mode: "iframe",
+          entry: "ui/kanban/index.html",
+          entry_url: "/api/plugins/suite/ui/kanban/index.html",
+          asset_base_url: "/api/plugins/suite/ui/",
+        },
+        {
+          key: "app:suite:hidden",
+          permission: "plugin_app:suite:hidden",
+          plugin_id: "suite",
+          app_id: "hidden",
+          name: "Hidden",
+          mode: "iframe",
+          entry: "ui/hidden/index.html",
+          entry_url: "/api/plugins/suite/ui/hidden/index.html",
+          asset_base_url: "/api/plugins/suite/ui/",
+        },
+      ],
+    });
+    const saved = {
+      groups: [{ id: "settings" }],
+      items: [{ key: "chat" }, { key: "app:suite:hidden", hidden: true }],
+    };
+    const editor = editorFromCatalog(sectionsWithApps, saved);
+    expect(editor.itemsByGroup.apps).toEqual(["app:suite:kanban"]);
+    expect(editor.hidden).toContain("app:suite:hidden");
   });
 });

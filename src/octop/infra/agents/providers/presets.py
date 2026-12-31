@@ -60,6 +60,18 @@ def _reasoning_profile(provider_id: str, model_id: str) -> dict[str, Any] | None
         }
 
     if provider.startswith("tencent-"):
+        if model == "hy4" and provider in {
+            "tencent-tokenhub",
+            "tencent-token-plan",
+            "tencent-token-plan-enterprise-cn",
+            "tencent-hy-token-plan",
+        }:
+            return {
+                "supported": True,
+                "adapter": "thinking",
+                "toggle": True,
+                "default_mode": "enabled",
+            }
         if model.startswith("minimax-"):
             return {
                 "supported": True,
@@ -290,20 +302,11 @@ def load_provider_presets() -> list[dict[str, Any]]:
             {
                 "id": "openai-codex",
                 "name": "OpenAI (ChatGPT)",
-                "base_url": "https://chatgpt.com/backend-api/codex",
+                "base_url": "https://api.openai.com/v1",
                 "protocol": "openai",
                 "api_key_prefix": "",
                 "auth_method": "codex_oauth",
-                "models": [
-                    {"id": "gpt-5.4", "name": "GPT-5.4", "enabled": True, "input": ["text"]},
-                    {
-                        "id": "gpt-5.4-mini",
-                        "name": "GPT-5.4 mini",
-                        "enabled": True,
-                        "input": ["text"],
-                    },
-                    {"id": "gpt-5.5", "name": "GPT-5.5", "enabled": True, "input": ["text"]},
-                ],
+                "models": [],  # account-specific; fetched on demand, never bundled
                 "logo_id": "openai",
             },
         )
@@ -335,6 +338,10 @@ def load_provider_presets() -> list[dict[str, Any]]:
             len(out),
         )
         out.insert(insert_at, onnx_preset)
+    if not any(p.get("id") == "magpie" for p in out):
+        from octop.infra.agents.providers.magpie import magpie_preset
+
+        out.insert(0, magpie_preset())
     if not any(p.get("purpose") == "embedding" and p.get("id") != "onnx" for p in out):
         out.extend(_embedding_cloud_presets())
     for preset in out:
@@ -344,4 +351,9 @@ def load_provider_presets() -> list[dict[str, Any]]:
             if profile is not None:
                 model["reasoning"] = True
                 model["reasoning_config"] = profile
+    # The host owns OAuth binding; bundled templates cannot claim which models an
+    # account can use.
+    for preset in out:
+        if preset.get("id") == "openai-codex":
+            preset["models"] = []
     return out

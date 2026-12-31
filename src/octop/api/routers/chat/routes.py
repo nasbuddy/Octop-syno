@@ -19,6 +19,7 @@ from octop.infra.agents.experts.catalog import (
     display_task_examples_for_agent,
     parse_task_examples,
     read_workspace_manifest_data,
+    welcome_payload_from_expert,
     welcome_payload_from_manifest_data,
     welcome_payload_has_content,
 )
@@ -32,7 +33,11 @@ from octop.infra.gateway.hitl.coordinator import (
 )
 from octop.infra.gateway.hitl.format import normalize_hitl_request
 from octop.infra.gateway.hitl.store import HitlPendingRecord
-from octop.infra.text_assist import require_host_models, run_text_assist
+from octop.infra.text_assist import (
+    require_host_models,
+    resolve_assist_model_for_user,
+    run_text_assist,
+)
 from octop.infra.utils.locale import resolve_request_locale
 
 router = APIRouter()
@@ -50,7 +55,8 @@ async def get_chat_welcome(
     Resolution order:
     1. Agent row ``welcome_message`` (instance-owned; set at create/edit).
     2. Agent workspace ``.octop/manifest.json`` (seeded at create; quick cards + fallback copy).
-    3. Default quick cards (``general-assistant`` or a small built-in set).
+    3. Catalog template for this expert, when the workspace has no manifest yet.
+    4. Default quick cards (``general-assistant`` or a small built-in set).
 
     Team hosts keep the team intro and show members' own quick cards — the host
     is not turned into cards.
@@ -74,6 +80,14 @@ async def get_chat_welcome(
             if welcome_payload_has_content(welcome):
                 payload = welcome
             parsed_examples = parse_task_examples(manifest)
+
+    if payload is None and row is not None and catalog is not None:
+        template_name = str(getattr(row, "template_name", None) or "").strip()
+        expert = catalog.get(template_name) if template_name else None
+        if expert is not None:
+            candidate = welcome_payload_from_expert(expert)
+            if welcome_payload_has_content(candidate):
+                payload = candidate
 
     if payload is None:
         payload = default_welcome_payload(catalog)
@@ -109,6 +123,9 @@ async def iter_dashboard_hitl_resume_sse(
     Follow-up interrupts during resume must land in the pending store so history
     reload / refresh can reinject the approval card (same as the initial turn).
     """
+    if pending is not None and hitl_coordinator.try_handoff(pending.pending_id, decisions):
+        yield format_sse("chunk", {"type": "done", "cron_continuing": True})
+        return
     rejected = any(isinstance(d, dict) and d.get("type") == "reject" for d in decisions)
     if pending is not None and pending.resume_agent_id:
         from octop.i18n.domains.slash import tr as slash_tr  # noqa: PLC0415
@@ -162,6 +179,10 @@ async def iter_dashboard_hitl_resume_sse(
             if not disconnected:
                 disconnected = await is_disconnected()
             if isinstance(chunk, dict) and chunk.get("type") == "hitl_required":
+                if followup_pause:
+                    # LangGraph astream v2 emits the same interrupt on both
+                    # updates and values frames; register and forward once.
+                    continue
                 followup_pause = True
                 request_payload = chunk.get("request")
                 if isinstance(request_payload, dict):
@@ -233,14 +254,16 @@ async def resume_hitl(
     server: Any = Depends(get_server),
 ) -> StreamingResponse:
     """Resume a paused human-in-the-loop tool approval and stream subsequent chunks."""
-    assert_agent_access(server, agent_id, user)
+    from octop.api.routers.chat.history import _require_thread  # noqa: PLC0415
+
+    thread_row = _require_thread(server, agent_id, body.thread_id, user, None)
     processor = server.app_runtime.gateway.processor
     hitl_coordinator = processor.hitl_coordinator
     requested_id = (body.pending_id or "").strip()
     pending = hitl_coordinator.store.resolve_pending_for_thread(
         body.thread_id,
         agent_id=agent_id,
-        user_id=user.id,
+        user_id=None if thread_row.contributed else user.id,
         pending_id=requested_id or None,
     )
     if requested_id and pending is None:
@@ -268,7 +291,7 @@ async def resume_hitl(
         if reason is not None:
             raise HTTPException(status_code=400, detail=reason)
 
-    if body.hitl_policy is not None:
+    if body.hitl_policy is not None and thread_row.user_id == user.id:
         hitl_coordinator.session_policies.set(body.thread_id, body.hitl_policy.model_dump())
 
     async def gen() -> AsyncIterator[str]:
@@ -305,11 +328,18 @@ async def polish_prompt(
 ) -> dict[str, str]:
     """Compat alias for ``POST /api/text/assist`` with ``kind=chat.prompt``."""
     assert_agent_access(server, agent_id, user)
+    runtime = getattr(server, "app_runtime", None)
+    registry = getattr(runtime, "agent_registry", None)
+    default_model = resolve_assist_model_for_user(
+        registry,
+        user_id=user.id,
+        requested_model=body.default_model,
+    )
     polished = await run_text_assist(
         models=require_host_models(server),
         kind="chat.prompt",
         text=body.text,
         locale=resolve_request_locale(request),
-        default_model=body.default_model,
+        default_model=default_model,
     )
     return {"text": polished}

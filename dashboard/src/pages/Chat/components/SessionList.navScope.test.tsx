@@ -1,7 +1,22 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, vi } from "vitest";
+
+vi.mock("../../Experts/components/EditAgentDrawer", () => ({
+  default: () => null,
+}));
+vi.mock("../../Experts/components/TeamDrawer", () => ({
+  default: ({ open }: { open: boolean }) =>
+    open ? <div role="dialog" aria-label="team-drawer" /> : null,
+}));
+vi.mock("../../Experts/components/CreateFromExpertDrawer", () => ({
+  default: () => null,
+}));
+vi.mock("../../Settings/AdvancedSettings/BridgeSettings", () => ({
+  default: ({ createOnly }: { createOnly?: boolean }) =>
+    createOnly ? <div role="dialog" aria-label="cloud-drawer" /> : null,
+}));
 import type { OctopAgent } from "../../../context/AgentContext";
 import { octopThreadsApi } from "../../../api/modules/octopThreads";
 import MinimalAgentSessionNav from "./MinimalAgentSessionNav";
@@ -112,16 +127,6 @@ describe("MinimalAgentSessionNav nav scopes", () => {
   });
 });
 
-function LocationProbe() {
-  const location = useLocation();
-  return (
-    <div>
-      {location.pathname}
-      {location.search}
-    </div>
-  );
-}
-
 describe("SessionList nav scopes", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -136,7 +141,7 @@ describe("SessionList nav scopes", () => {
     );
     localStorage.setItem(
       "octop:hidden-shared-experts",
-      JSON.stringify(["shared-expert"]),
+      JSON.stringify(["shared-expert", "idle-expert"]),
     );
     const shared = {
       ...agent({ agent_id: "shared-expert", name: "共享专家" }),
@@ -148,6 +153,7 @@ describe("SessionList nav scopes", () => {
         <SessionList
           agents={[
             agent({ agent_id: "local-expert", name: "本地专家" }),
+            agent({ agent_id: "idle-expert", name: "闲置专家" }),
             shared,
           ]}
           sessions={[]}
@@ -170,11 +176,13 @@ describe("SessionList nav scopes", () => {
 
     expect(screen.getByTitle("chat.expertPin")).toBeInTheDocument();
     expect(screen.queryByText("共享专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("闲置专家")).not.toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: "chat.expertListHidden" }),
     );
     expect(screen.getByText("共享专家")).toBeInTheDocument();
+    expect(screen.getByText("闲置专家")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "chat.expertListHiddenCollapse" }),
     ).toHaveAttribute("aria-expanded", "true");
@@ -184,6 +192,57 @@ describe("SessionList nav scopes", () => {
     expect(
       screen.getByRole("button", { name: "chat.expertListHiddenCollapse" }),
     ).toBeInTheDocument();
+  });
+
+  it("leaves the active hidden expert in the hidden group", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(
+      "octop:hidden-shared-experts",
+      JSON.stringify(["idle-expert"]),
+    );
+    render(
+      <MemoryRouter>
+        <SessionList
+          agents={[
+            agent({ agent_id: "local-expert", name: "本地专家" }),
+            agent({ agent_id: "idle-expert", name: "闲置专家" }),
+          ]}
+          sessions={[]}
+          activeId={null}
+          activeAgentId="idle-expert"
+          hasMore={false}
+          loadingMore={false}
+          onLoadMore={() => undefined}
+          onFetchAllSessions={() => undefined}
+          onSelect={() => undefined}
+          onAgentSelect={() => undefined}
+          onNewChat={() => undefined}
+          onDelete={() => undefined}
+          onRename={() => undefined}
+          onPin={() => undefined}
+          onFork={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByText("闲置专家")).not.toBeInTheDocument();
+    const toggle = screen.getByRole("button", {
+      name: "chat.expertListHidden",
+    });
+    expect(
+      screen.getByText("本地专家").compareDocumentPosition(toggle) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await user.click(toggle);
+    const hiddenName = screen.getByText("闲置专家");
+    const collapse = screen.getByRole("button", {
+      name: "chat.expertListHiddenCollapse",
+    });
+    expect(
+      collapse.compareDocumentPosition(hiddenName) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it("filters experts, teams, and cloud under the search box", async () => {
@@ -216,41 +275,99 @@ describe("SessionList nav scopes", () => {
     expect(screen.queryByText("本地团队")).not.toBeInTheDocument();
   });
 
-  it("links an empty team or cloud tab to the create page", async () => {
+  it("opens a drawer for an empty team or cloud tab", async () => {
     const user = userEvent.setup();
     render(
       <MemoryRouter initialEntries={["/chat"]}>
-        <Routes>
-          <Route
-            path="/chat"
-            element={
-              <SessionList
-                agents={[agent({ agent_id: "local-expert", name: "本地专家" })]}
-                sessions={[]}
-                activeId={null}
-                activeAgentId="local-expert"
-                hasMore={false}
-                loadingMore={false}
-                onLoadMore={() => undefined}
-                onFetchAllSessions={() => undefined}
-                onSelect={() => undefined}
-                onAgentSelect={() => undefined}
-                onNewChat={() => undefined}
-                onDelete={() => undefined}
-                onRename={() => undefined}
-                onPin={() => undefined}
-                onFork={() => undefined}
-              />
-            }
-          />
-          <Route path="/experts" element={<LocationProbe />} />
-          <Route path="/bridge" element={<LocationProbe />} />
-        </Routes>
+        <SessionList
+          agents={[agent({ agent_id: "local-expert", name: "本地专家" })]}
+          sessions={[]}
+          activeId={null}
+          activeAgentId="local-expert"
+          hasMore={false}
+          loadingMore={false}
+          onLoadMore={() => undefined}
+          onFetchAllSessions={() => undefined}
+          onSelect={() => undefined}
+          onAgentSelect={() => undefined}
+          onNewChat={() => undefined}
+          onDelete={() => undefined}
+          onRename={() => undefined}
+          onPin={() => undefined}
+          onFork={() => undefined}
+        />
       </MemoryRouter>,
     );
 
     await user.click(screen.getByRole("tab", { name: "团队" }));
+    expect(screen.getByText("还没有团队")).toBeInTheDocument();
+    expect(
+      screen.getByText("把几个专家组成团队，一起处理同一件事。"),
+    ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "创建第一个团队" }));
-    expect(screen.getByText("/experts?tab=teams")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("dialog", { name: "team-drawer" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "云端" }));
+    expect(screen.getByText("还没有云端协同")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "添加云端" }));
+    expect(
+      await screen.findByRole("dialog", { name: "cloud-drawer" }),
+    ).toBeInTheDocument();
+  });
+
+  it("hides aborted label in session rows while keeping failed label", () => {
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <SessionList
+          agents={[agent({ agent_id: "local-expert", name: "本地专家" })]}
+          sessions={[
+            {
+              id: "thr_aborted",
+              threadId: "thr_aborted",
+              name: "已中止的对话",
+              updatedAt: null,
+              channelType: "dashboard",
+              lastTurn: {
+                id: "t1",
+                status: "aborted",
+                phase: "ended",
+                resume_count: 0,
+              },
+            },
+            {
+              id: "thr_failed",
+              threadId: "thr_failed",
+              name: "失败的对话",
+              updatedAt: null,
+              channelType: "dashboard",
+              lastTurn: {
+                id: "t2",
+                status: "failed",
+                phase: "ended",
+                resume_count: 0,
+              },
+            },
+          ]}
+          activeId={null}
+          activeAgentId="local-expert"
+          hasMore={false}
+          loadingMore={false}
+          onLoadMore={() => undefined}
+          onFetchAllSessions={() => undefined}
+          onSelect={() => undefined}
+          onAgentSelect={() => undefined}
+          onNewChat={() => undefined}
+          onDelete={() => undefined}
+          onRename={() => undefined}
+          onPin={() => undefined}
+          onFork={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByText("chat.turn.aborted")).toBeNull();
+    expect(screen.getByText("chat.turn.failed")).toBeInTheDocument();
   });
 });

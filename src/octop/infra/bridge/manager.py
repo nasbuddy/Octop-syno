@@ -7,8 +7,8 @@ import ipaddress
 import json
 import logging
 from contextlib import suppress
-from typing import Any
-from urllib.parse import urljoin, urlparse, urlsplit
+from typing import Any, NoReturn
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit
 
 import httpx
 import websockets
@@ -62,10 +62,104 @@ def _handshake_http_status(exc: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
+def _close_frame(exc: BaseException) -> Any:
+    return getattr(exc, "rcvd", None) or getattr(exc, "sent", None)
+
+
 def _close_code(exc: BaseException) -> int | None:
-    rcvd = getattr(exc, "rcvd", None)
-    code = getattr(rcvd, "code", None)
+    frame = _close_frame(exc)
+    code = getattr(frame, "code", None)
     return code if isinstance(code, int) else None
+
+
+def _close_reason(exc: BaseException) -> str:
+    frame = _close_frame(exc)
+    reason = getattr(frame, "reason", None)
+    if isinstance(reason, bytes):
+        reason = reason.decode("utf-8", errors="replace")
+    return str(reason or "").strip()
+
+
+_DIAL_ERROR_PREFIX = "octop:apiErrors."
+# The peer will reject these the same way on every retry. Fail the dial at once
+# and keep the readable error; do not spend the auto-reconnect budget on them.
+_PERMANENT_DIAL_CODES = frozenset(
+    {
+        ErrorCode.BRIDGE_SELF_CONNECT,
+        ErrorCode.BRIDGE_PEER_FORBIDDEN,
+        ErrorCode.BRIDGE_PEER_CONNECTION_OWNED,
+        ErrorCode.BRIDGE_CONNECTION_LIMIT,
+        ErrorCode.BRIDGE_AUTH_FAILED,
+    }
+)
+
+
+def bridge_failure_from_dial(exc: BaseException) -> OctopError:
+    """Map a peer WebSocket close into a user-facing bridge error.
+
+    The raw ``websockets`` text (``received 4003 (private use) ...``) is not
+    something to show in the dashboard.
+    """
+    reason = _close_reason(exc).lower()
+    code = _close_code(exc)
+    if code == 4004 or "self connect" in reason:
+        return OctopError(
+            ErrorCode.BRIDGE_SELF_CONNECT,
+            "cannot link this Octop instance to itself",
+        )
+    if code == 4003 and "permission" in reason:
+        return OctopError(
+            ErrorCode.BRIDGE_PEER_FORBIDDEN,
+            "peer account lacks cloud collab permission",
+        )
+    if code == 4003 and "owned by another" in reason:
+        return OctopError(
+            ErrorCode.BRIDGE_PEER_CONNECTION_OWNED,
+            "connection owned by another user on the peer",
+        )
+    if code == 4008 or "connection limit" in reason:
+        return OctopError(
+            ErrorCode.BRIDGE_CONNECTION_LIMIT,
+            f"at most {MAX_CONNECTIONS_PER_USER} cloud collab connections",
+            details={"limit": MAX_CONNECTIONS_PER_USER},
+        )
+    if code == 4001:
+        return OctopError(ErrorCode.BRIDGE_AUTH_FAILED, "peer rejected credentials")
+    return OctopError(ErrorCode.BRIDGE_PEER_UNREACHABLE, _annotate_bridge_dial_error(exc))
+
+
+def dial_error_note(exc: BaseException) -> str:
+    """Persist a bridge dial failure. Known cases use an ``octop:`` i18n key.
+
+    Interpolation values (for example the connection ``limit``) ride in the
+    query so the dashboard and the API toast can format the same sentence.
+    """
+    failure = bridge_failure_from_dial(exc)
+    if failure.code is not ErrorCode.BRIDGE_PEER_UNREACHABLE:
+        note = f"{_DIAL_ERROR_PREFIX}{failure.code.value}"
+        if failure.details:
+            note = f"{note}?{urlencode(failure.details)}"
+        return note
+    reason = _close_reason(exc)
+    if reason:
+        return reason
+    return _annotate_bridge_dial_error(exc)
+
+
+def error_from_dial_note(note: str | None) -> OctopError | None:
+    text = (note or "").strip()
+    if not text.startswith(_DIAL_ERROR_PREFIX):
+        return None
+    body = text[len(_DIAL_ERROR_PREFIX) :]
+    name, _, query = body.partition("?")
+    try:
+        code = ErrorCode(name)
+    except ValueError:
+        return None
+    details: dict[str, Any] = {}
+    for key, value in parse_qsl(query, keep_blank_values=False):
+        details[key] = int(value) if key == "limit" and value.isdigit() else value
+    return OctopError(code, name, details=details)
 
 
 def _should_refresh_peer_token(exc: BaseException) -> bool:
@@ -168,6 +262,20 @@ def observe_ws_client_host(websocket: Any) -> str:
     return _host_label(host)
 
 
+def _looks_like_ip_label(name: str) -> bool:
+    """True when ``name`` is a bare IPv4/IPv6 string (legacy inbound defaults)."""
+    text = (name or "").strip()
+    if not text:
+        return False
+    # Zone id (fe80::1%eth0) — compare the address part only.
+    host = text.split("%", 1)[0].strip("[]")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
 def inbound_default_display_name(
     *,
     connection_id: str,
@@ -175,26 +283,58 @@ def inbound_default_display_name(
     advertise_base_url: str = "",
     peer_username: str = "",
     existing_name: str | None = None,
+    locale: str = "zh",
 ) -> str:
     """Local label for a reverse row.
 
-    A name already stored on this side always wins, so renaming here does not
-    follow the initiator and an initiator rename does not overwrite this side.
-    New rows default to the observed client IP (or a non-loopback advertised
-    host), which the owner can edit afterwards.
+    Owner renames stick. Legacy auto names that were just an IP are refreshed
+    to ``{peer_username} 的 Octop`` on the next hello so reconnects clean up
+    ugly defaults without clobbering intentional edits.
     """
+    from octop.i18n import tr
+
     existing = (existing_name or "").strip()
-    if existing:
+    auto_hosts = {
+        value
+        for value in (
+            _host_label(client_host),
+            _advertise_host_label(advertise_base_url),
+            connection_id,
+            "Remote",
+        )
+        if value
+    }
+    if existing and existing not in auto_hosts and not _looks_like_ip_label(existing):
         return existing[:64]
+    username = (peer_username or "").strip()
+    if username:
+        return tr("bridge.inbound_display_name", locale, name=username)[:64]
     for candidate in (
         _host_label(client_host),
         _advertise_host_label(advertise_base_url),
-        (peer_username or "").strip(),
         connection_id,
     ):
         if candidate:
             return candidate[:64]
     return "Remote"
+
+
+def inbound_default_notes(
+    *,
+    existing_notes: str | None = None,
+    locale: str = "zh",
+) -> str:
+    """Description shown on inbound cards (same slot as outbound notes).
+
+    Owner-edited notes stick; empty / missing notes get the localized default
+    so reverse cards match outbound layout without a separate hint block.
+    """
+    from octop.i18n import tr
+
+    existing = (existing_notes or "").strip()
+    if existing:
+        return existing[:500]
+    return tr("bridge.inbound_default_notes", locale)[:500]
 
 
 def _absolute_peer_url(base_url: str, maybe_path: str | None) -> str | None:
@@ -661,15 +801,26 @@ class BridgeManager:
                 self._reconnect_failures[connection_id] = 0
                 return self._repo.get(connection_id) or row
             if task.done():
-                exc = task.exception() if not task.cancelled() else None
-                msg = str(exc) if exc else "bridge connect failed"
-                latest = self._repo.get(connection_id)
-                if latest is not None and latest.status != "error":
-                    self._repo.update_status(connection_id, status="error", last_error=msg[:500])
-                raise OctopError(ErrorCode.BRIDGE_PEER_UNREACHABLE, msg)
+                self._raise_dial_failure(connection_id)
             await asyncio.sleep(0.1)
-        self._repo.update_status(connection_id, status="error", last_error="bridge connect timeout")
-        raise OctopError(ErrorCode.BRIDGE_PEER_UNREACHABLE, "bridge connect timeout")
+        self._raise_dial_failure(connection_id, fallback="bridge connect timeout")
+
+    def _raise_dial_failure(
+        self, connection_id: str, *, fallback: str = "bridge connect failed"
+    ) -> NoReturn:
+        latest = self._repo.get(connection_id)
+        note = latest.last_error if latest is not None else None
+        known = error_from_dial_note(note)
+        if known is not None:
+            if latest is not None and latest.status != "error":
+                self._repo.update_status(
+                    connection_id, status="error", last_error=(note or "")[:500]
+                )
+            raise known
+        detail = (note or fallback)[:500]
+        if latest is not None and latest.status != "error":
+            self._repo.update_status(connection_id, status="error", last_error=detail)
+        raise OctopError(ErrorCode.BRIDGE_PEER_UNREACHABLE, detail)
 
     async def disconnect(self, connection_id: str) -> None:
         self._user_stopped.add(connection_id)
@@ -888,7 +1039,17 @@ class BridgeManager:
                     )
                     continue
                 retried_auth = False
-                detail = _annotate_bridge_dial_error(exc)
+                detail = dial_error_note(exc)
+                if bridge_failure_from_dial(exc).code in _PERMANENT_DIAL_CODES:
+                    if self._repo.get(connection_id) is not None:
+                        self._repo.update_status(
+                            connection_id, status="error", last_error=detail[:500]
+                        )
+                    # Leave auto-reconnect enabled, but stop this supervisor so a
+                    # rejected login does not wait out the backoff or overwrite
+                    # the readable error with the English disable line.
+                    self._user_stopped.add(connection_id)
+                    return
                 failures = self._reconnect_failures.get(connection_id, 0) + 1
                 self._reconnect_failures[connection_id] = failures
                 if self._repo.get(connection_id) is not None:
@@ -989,12 +1150,17 @@ class BridgeManager:
             # Dial the peer URL directly. The bearer header survives proxies
             # that strip the query string; peers that only read ``token``
             # still see the query.
+            #
+            # Library keepalive is off. A 20s protocol ping_timeout closes the
+            # socket when a busy peer (demo.octop.chat) is late to pong, and
+            # the supervisor immediately redials, so the link flaps. NAT / L7
+            # idle timers are reset by BridgeSession application pings instead.
             async with websockets.connect(
                 url,
                 open_timeout=20,
                 max_size=BRIDGE_WS_MAX_BYTES,
-                ping_interval=20,
-                ping_timeout=20,
+                ping_interval=None,
+                ping_timeout=None,
                 proxy=None,
                 additional_headers={"Authorization": f"Bearer {token}"},
             ) as ws:
@@ -1053,6 +1219,7 @@ class BridgeManager:
                     on_tunnel_request=lambda p: self._handle_inbound_tunnel(connection_id, p),
                     on_turn_frame=lambda p: self._handle_inbound_turn(connection_id, p),
                     on_browser_frame=lambda p: self._handle_inbound_browser(connection_id, p),
+                    on_workspace_call=lambda p: self._handle_workspace_call(connection_id, p),
                     close_transport=close_transport,
                 )
                 await self._register_session(connection_id, session)
@@ -1128,6 +1295,13 @@ class BridgeManager:
             return
 
         existing = self._repo.get(connection_id)
+        # An outbound row (we stored the peer password) only exists on the
+        # instance that allocated this connection id. A hello for that id means
+        # the dial reached this same Octop — often because the typed URL does
+        # not match the advertised address, so the earlier self-check missed it.
+        if existing is not None and bool(existing.credential_blob):
+            await websocket.close(code=4004, reason="self connect")
+            return
         if existing is not None and int(existing.owner_user_id) != int(user.id):
             await websocket.close(code=4003, reason="connection owned by another user")
             return
@@ -1139,17 +1313,29 @@ class BridgeManager:
             await websocket.close(code=4008, reason="connection limit")
             return
         client_host = observe_ws_client_host(websocket)
+        from octop.infra.utils.locale import resolve_user_locale
+
+        locale = resolve_user_locale(
+            user_repo=self._users,
+            user_id=int(user.id),
+            channel_type="dashboard",
+        )
         preferred = inbound_default_display_name(
             connection_id=connection_id,
             client_host=client_host,
             advertise_base_url=advertise_base,
             peer_username=advertise_user,
             existing_name=existing.display_name if existing is not None else None,
+            locale=locale,
         )
         display_name = self._allocate_display_name(
             owner_user_id=int(user.id),
             preferred=preferred,
             exclude_connection_id=connection_id if existing is not None else None,
+        )
+        notes = inbound_default_notes(
+            existing_notes=existing.notes if existing is not None else None,
+            locale=locale,
         )
 
         self._repo.upsert_reverse(
@@ -1158,6 +1344,7 @@ class BridgeManager:
             peer_base_url=advertise_base,
             peer_username=advertise_user,
             display_name=display_name,
+            notes=notes,
             status="connected",
             peer_client_host=client_host or None,
         )
@@ -1169,6 +1356,7 @@ class BridgeManager:
             on_tunnel_request=lambda p: self._handle_inbound_tunnel(connection_id, p),
             on_turn_frame=lambda p: self._handle_inbound_turn(connection_id, p),
             on_browser_frame=lambda p: self._handle_inbound_browser(connection_id, p),
+            on_workspace_call=lambda p: self._handle_workspace_call(connection_id, p),
             close_transport=close_transport,
         )
         await self._register_session(connection_id, session)
@@ -1694,6 +1882,17 @@ class BridgeManager:
         async def send_frame(frame: dict[str, Any]) -> None:
             await chunk_queue.put(frame)
 
+        token = str(payload.get("file_target_token") or "").strip()
+        directory = str(payload.get("local_directory") or "").strip()
+        if token and directory:
+            from octop.infra.bridge.local_workspace import register_peer_target
+
+            register_peer_target(
+                token,
+                session=sess,
+                directory=directory,
+                execute=bool(payload.get("local_execute")),
+            )
         runner = self._peer_turn_runner
         if runner is None:
             await sess.send_json(
@@ -2137,6 +2336,69 @@ class BridgeManager:
         if not sess.closed:
             await sess.send_json({"type": "turn.end", "request_id": request_id})
 
+    async def _attach_local_directory(
+        self,
+        connection_id: str,
+        owner_user_id: int,
+        turn_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        directory = str(turn_payload.get("local_directory") or "").strip()
+        if not directory:
+            return turn_payload
+        from octop.i18n import tr
+        from octop.infra.bridge.local_workspace import LocalDirectoryError, open_local_workspace
+        from octop.infra.utils.locale import resolve_user_locale
+
+        try:
+            grant = await asyncio.to_thread(open_local_workspace, directory, connection_id)
+        except LocalDirectoryError as exc:
+            locale = resolve_user_locale(
+                user_repo=self._users,
+                user_id=owner_user_id,
+                channel_type="dashboard",
+            )
+            raise OctopError(
+                ErrorCode.BRIDGE_TUNNEL_FAILED,
+                tr(f"bridge.local_directory_{exc.code}", locale),
+            ) from exc
+        outbound = dict(turn_payload)
+        outbound["local_directory"] = grant.directory
+        outbound["file_target_token"] = grant.token
+        outbound["local_execute"] = grant.execute
+        return outbound
+
+    async def _handle_workspace_call(self, connection_id: str, payload: dict[str, Any]) -> None:
+        sess = self._sessions.get(connection_id)
+        if sess is None or sess.closed:
+            return
+        req_id = str(payload.get("id") or "")
+        from octop.infra.bridge.local_workspace import run_local_workspace_op
+
+        raw_args = payload.get("args")
+        args = raw_args if isinstance(raw_args, dict) else {}
+        try:
+            result = await run_local_workspace_op(
+                token=str(payload.get("token") or ""),
+                connection_id=connection_id,
+                op=str(payload.get("op") or ""),
+                args=args,
+            )
+        except Exception as exc:
+            logger.warning("bridge workspace call failed", exc_info=True)
+            if not sess.closed:
+                await sess.send_json(
+                    {
+                        "type": "workspace.result",
+                        "id": req_id,
+                        "ok": False,
+                        "error": str(exc)[:500],
+                    }
+                )
+            return
+        if sess.closed:
+            return
+        await sess.send_json({"type": "workspace.result", "id": req_id, "ok": True, **result})
+
     async def relay_user_turn(
         self,
         *,
@@ -2151,6 +2413,9 @@ class BridgeManager:
 
         self.get_usable(connection_id, owner_user_id)
         sess = await self._require_live_session(connection_id)
+        turn_payload = await self._attach_local_directory(
+            connection_id, owner_user_id, turn_payload
+        )
         request_id = uuid.uuid4().hex
         queue = await self.open_turn_waiter(request_id)
         try:

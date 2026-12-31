@@ -3,7 +3,9 @@ import {
   agentAttachmentAccessUrl,
   agentMediaPreviewUrl,
   canonicalizeMediaApiUrl,
+  collectToolMediaFromToolData,
   isHostAbsoluteMediaPath,
+  isMediaPushTool,
   needsAuthBlobFetch,
   parseStructuredToolOutput,
   parseToolExecutionFeedback,
@@ -111,6 +113,20 @@ describe("needsAuthBlobFetch", () => {
 });
 
 describe("parseStructuredToolOutput", () => {
+  it("renders MCP screenshots with top-level base64 (Open Computer Use)", () => {
+    const parsed = parseStructuredToolOutput(
+      JSON.stringify([
+        { type: "text", text: "App=TextEdit" },
+        { type: "image", base64: "iVBORw0KGgo=", mime_type: "image/png" },
+      ]),
+      "agent-1",
+    );
+
+    expect(parsed.images).toHaveLength(1);
+    expect(parsed.images[0].url).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(parsed.textOutput).toContain("App=TextEdit");
+  });
+
   it("renders WorkBuddy image generation envelopes from workspace paths", () => {
     const parsed = parseStructuredToolOutput(
       JSON.stringify({
@@ -129,6 +145,37 @@ describe("parseStructuredToolOutput", () => {
     expect(parsed.images).toHaveLength(1);
     expect(parsed.images[0].url).toContain("/api/agents/agent-1/media/preview");
     expect(parsed.images[0].url).toContain("generated%2Fimages%2Fa.png");
+  });
+
+  it("renders 3D generation envelopes as preview images and downloadable model files", () => {
+    const parsed = parseStructuredToolOutput(
+      JSON.stringify({
+        type: "3d_gen_tool_result",
+        previews: [
+          {
+            path: "generated/3d/preview.png",
+            mediaType: "image/png",
+          },
+        ],
+        models: [
+          {
+            path: "generated/3d/mesh.glb",
+            mediaType: "model/gltf-binary",
+          },
+        ],
+      }),
+      "agent-1",
+    );
+
+    expect(parsed.images).toHaveLength(1);
+    expect(parsed.images[0].url).toContain("/api/agents/agent-1/media/preview");
+    expect(parsed.images[0].url).toContain("generated%2F3d%2Fpreview.png");
+    expect(parsed.files).toHaveLength(1);
+    expect(parsed.files[0].url).toContain(
+      "/api/agents/agent-1/workspace/download",
+    );
+    expect(parsed.files[0].url).toContain("generated%2F3d%2Fmesh.glb");
+    expect(parsed.files[0].filename).toBe("mesh.glb");
   });
 
   it("keeps actionable feedback when a generation envelope has no media", () => {
@@ -200,5 +247,62 @@ describe("agentAttachmentAccessUrl", () => {
     expect(
       agentAttachmentAccessUrl("a1", "inbound/x.pdf", "application/pdf"),
     ).toContain("/workspace/download?");
+  });
+});
+
+describe("collectToolMediaFromToolData", () => {
+  it("matches backend delivery tool allowlist", () => {
+    expect(isMediaPushTool("send_file_to_user")).toBe(true);
+    expect(isMediaPushTool("namespace/desktop_screenshot")).toBe(true);
+    expect(isMediaPushTool("generate_image")).toBe(true);
+    expect(isMediaPushTool("ls")).toBe(false);
+    expect(isMediaPushTool("read_file")).toBe(false);
+    expect(isMediaPushTool("browser_use")).toBe(false);
+  });
+
+  it("ignores plain-text and argument image paths for non-delivery tools", () => {
+    const lsMedia = collectToolMediaFromToolData(
+      {
+        name: "ls",
+        arguments: JSON.stringify({ path: "inbound" }),
+        output: "/Users/alice/.octop/agents/A1/inbound/1795000000_old.png",
+      },
+      "A1",
+    );
+    expect(lsMedia.images).toEqual([]);
+
+    const readMedia = collectToolMediaFromToolData(
+      {
+        name: "read_file",
+        arguments: JSON.stringify({ file_path: "inbound/1795000000_old.png" }),
+        output: "Read image metadata",
+      },
+      "A1",
+    );
+    expect(readMedia.images).toEqual([]);
+  });
+
+  it("keeps plain-text and argument inference for delivery tools", () => {
+    const shotMedia = collectToolMediaFromToolData(
+      {
+        name: "desktop_screenshot",
+        output:
+          "Screenshot saved to /Users/alice/.octop/agents/A1/outbound/screen.png",
+      },
+      "A1",
+    );
+    expect(shotMedia.images).toHaveLength(1);
+    expect(shotMedia.images[0].filename).toBe("screen.png");
+
+    const sendMedia = collectToolMediaFromToolData(
+      {
+        name: "send_file_to_user",
+        arguments: JSON.stringify({ file_path: "outbound/chart.png" }),
+        output: "Sent file",
+      },
+      "A1",
+    );
+    expect(sendMedia.images).toHaveLength(1);
+    expect(sendMedia.images[0].filename).toBe("chart.png");
   });
 });

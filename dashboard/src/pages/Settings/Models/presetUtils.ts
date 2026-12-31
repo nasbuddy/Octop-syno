@@ -16,6 +16,7 @@ const PRESET_GROUP_ORDER = [
   "aliyun",
   "volcengine",
   "zhipu",
+  "iflytek",
 ] as const;
 
 function comparePresetGroups(a: PresetGroup, b: PresetGroup): number {
@@ -72,10 +73,16 @@ const LEGACY_PRESET_NAMES: Record<string, string[]> = {
   "dashscope-embedding": ["DashScope Embeddings"],
 };
 
+// OAuth callbacks always upsert this exact provider name, including legacy rows.
+export const CODEX_PROVIDER_NAME = "openai-codex";
+
 export function findConfiguredProvider(
   preset: ProviderPreset,
   providers: ProviderRow[],
 ): ProviderRow | undefined {
+  if (preset.id === CODEX_PROVIDER_NAME) {
+    return providers.find((p) => p.name === CODEX_PROVIDER_NAME);
+  }
   const aliases = new Set([
     preset.name,
     preset.id,
@@ -110,7 +117,7 @@ export function groupPresets(presets: ProviderPreset[]): {
 
   const grouped: PresetGroup[] = [];
   for (const group of groupMap.values()) {
-    if (group.presets.length >= 2) {
+    if (group.presets.length >= 2 || group.groupKey === "iflytek") {
       grouped.push(group);
     } else {
       ungrouped.push(...group.presets);
@@ -127,7 +134,9 @@ export function isPresetProvider(
   presets: ProviderPreset[],
 ): boolean {
   return presets.some(
-    (preset) => provider.name === preset.name || provider.name === preset.id,
+    (preset) =>
+      provider.name === preset.id ||
+      (preset.id !== CODEX_PROVIDER_NAME && provider.name === preset.name),
   );
 }
 
@@ -140,7 +149,7 @@ export function isLocalPreset(preset: ProviderPreset): boolean {
 /** Presets / groups hidden behind "更多模型提供商" on admin Models (and setup). */
 const OVERSEAS_PRESET_IDS = new Set([
   "openai",
-  "openai-codex",
+  CODEX_PROVIDER_NAME,
   "anthropic",
   "gemini",
   "groq",

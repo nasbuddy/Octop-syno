@@ -8,6 +8,52 @@
   flex-direction: column;
 }
 
+/* Same gutters and column as `.chatInput` / `.inputWrapper`, so the notice
+   shares the composer's left and right edges. */
+.scheduledRunBanner {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0 0 8px;
+  padding-inline: var(--chat-column-pad-x, 32px);
+
+  @media (max-width: 767px) {
+    padding-inline: 12px;
+  }
+}
+
+.scheduledRunBannerTrack {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--chat-column-max, 1000px);
+  min-width: 280px;
+  margin: 0 auto;
+}
+
+.chatMainWithTurnRail .scheduledRunBanner {
+  padding-inline-start: var(--chat-turn-rail-gutter);
+}
+
+@container chat-main (max-width: 560px) {
+  .scheduledRunBanner {
+    padding-inline: 12px;
+  }
+
+  .scheduledRunBannerTrack {
+    min-width: 0;
+  }
+}
+
+.scheduledRunPartial {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  color: var(--ant-color-text-secondary, #666);
+  font-size: 13px;
+}
+
+.scheduledRunApproval {
+  margin-top: 8px;
+}
+
 /* Left gutter so the in-thread turn timeline ticks do not cover bubbles.
    Prefer parent `.chatMainWithTurnRail` (title + composer + list). This local
    class remains as a fallback when MessageList is mounted alone. */
@@ -232,6 +278,19 @@
   }
 }
 
+// The change card mounts for every settled turn and self-hides when no
+// source has files; :empty collapses the wrapper so hidden cards add no
+// flex-gap spacing.
+.turnInset:empty {
+  display: none;
+}
+
+// A settled turn whose only content would be the (collapsed) empty change
+// card must not leave the turn wrapper's spacing behind.
+.assistantTurn:has(> .turnInset:empty:only-child) {
+  display: none;
+}
+
 .turnInset {
   .chatMsgColumns();
   max-width: 100%;
@@ -368,7 +427,7 @@
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  overflow: hidden;
+  overflow: visible;
   line-height: 0;
 }
 
@@ -661,7 +720,153 @@
 .generatingText {
   font-size: 12px;
   color: var(--fn-text-tertiary);
-  margin-left: 4px;
+  min-width: 0;
+}
+
+.generatingDots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+/* ---------- Inline turn outcome notice (below last message) ---------- */
+.turnOutcomeSlot {
+  padding: 0 0 12px;
+  min-width: 0;
+}
+
+.turnOutcomeNotice {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fn-text-secondary);
+  border: 1px solid var(--fn-border-secondary, rgba(127, 127, 127, 0.14));
+  background: var(--fn-bg-secondary, rgba(127, 127, 127, 0.08));
+}
+
+.turnOutcomeBlock {
+  display: flex;
+  align-items: flex-start;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.turnOutcome_aborted {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fn-text-tertiary);
+  font-size: 13px;
+
+  .turnOutcomeTitle {
+    font-weight: 400;
+  }
+}
+
+.turnOutcome_error {
+  color: var(--fn-text-primary);
+  background: color-mix(
+    in srgb,
+    var(--ant-color-error, #ff4d4f) 8%,
+    transparent
+  );
+  border-color: color-mix(
+    in srgb,
+    var(--ant-color-error, #ff4d4f) 24%,
+    transparent
+  );
+
+  .turnOutcomeIcon {
+    color: var(--ant-color-error, #ff4d4f);
+  }
+}
+
+.turnOutcome_warning {
+  color: var(--fn-text-primary);
+  background: color-mix(
+    in srgb,
+    var(--ant-color-warning, #faad14) 9%,
+    transparent
+  );
+  border-color: color-mix(
+    in srgb,
+    var(--ant-color-warning, #faad14) 24%,
+    transparent
+  );
+
+  .turnOutcomeIcon {
+    color: var(--ant-color-warning, #faad14);
+  }
+}
+
+.turnOutcome_info {
+  color: var(--fn-text-primary);
+  background: color-mix(
+    in srgb,
+    var(--ant-color-info, #1677ff) 8%,
+    transparent
+  );
+  border-color: color-mix(
+    in srgb,
+    var(--ant-color-info, #1677ff) 24%,
+    transparent
+  );
+
+  .turnOutcomeIcon {
+    color: var(--ant-color-info, #1677ff);
+  }
+}
+
+.turnOutcomeIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-top: 1px;
+}
+
+.turnOutcomeContent {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.turnOutcomeTitle {
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.turnOutcomeDesc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--fn-text-secondary);
+}
+
+.turnOutcomeAction {
+  flex: none;
+  margin-inline-start: 6px;
+  align-self: center;
+}
+
+.turnOutcomeSpin {
+  animation: turnOutcomeSpin 1s linear infinite;
+}
+
+@keyframes turnOutcomeSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* ---------- Tool-only message row (no bubble wrapper) ---------- */
@@ -728,14 +933,11 @@
   }
 }
 
-.inlineToolStatusLive {
+.inlineToolLiveDots {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  margin-left: auto;
+  gap: 3px;
   flex-shrink: 0;
-  color: var(--fn-color-brand);
-  font-size: 12px;
 
   .thinkingDot {
     width: 5px;
@@ -1291,6 +1493,276 @@
     color 0.15s ease;
 }
 
+.fileChangeList {
+  justify-self: start;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fileChangeRow {
+  margin-top: 0;
+}
+
+.fileChangeName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fileChangePending,
+.fileChangeRowStats {
+  flex-shrink: 0;
+}
+
+.fileChangePending {
+  color: var(--fn-text-tertiary);
+  font-weight: 400;
+}
+
+.fileChangeRowStats {
+  display: inline-flex;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fileChangeAdd {
+  color: var(--fn-color-success, #389e0d);
+}
+
+.fileChangeDel {
+  color: var(--fn-color-danger, #cf1322);
+}
+
+.turnChangeCard {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--fn-border-secondary);
+  border-radius: 10px;
+  background: var(--fn-bg-primary);
+  overflow: hidden;
+}
+
+.turnChangeSummary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 0;
+  padding: 9px 14px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fn-text-primary);
+  justify-self: stretch;
+
+  &:hover {
+    background: var(--fn-bg-hover, rgba(0, 0, 0, 0.03));
+    box-shadow: none;
+    color: var(--fn-text-primary);
+    border-color: transparent;
+
+    .openBrowserPromptArrow {
+      transform: none;
+    }
+  }
+}
+
+.turnChangeSummaryText {
+  font-weight: 600;
+}
+
+.turnChangeUndo {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--fn-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+
+  &:hover {
+    color: var(--fn-color-brand);
+    background: var(--fn-bg-hover, rgba(0, 0, 0, 0.04));
+  }
+}
+
+.turnRewindFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.turnRewindList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.turnRewindHint {
+  color: var(--fn-text-tertiary);
+  font-size: 12px;
+  margin: 0 0 4px;
+}
+
+.turnRewindRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--fn-border-secondary);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.turnRewindTagSafe {
+  color: var(--fn-color-success, #389e0d);
+  flex-shrink: 0;
+}
+
+.turnRewindTagUnsafe {
+  color: var(--fn-color-danger, #cf1322);
+  flex-shrink: 0;
+}
+
+.turnRewindTagIgnored {
+  color: var(--fn-text-tertiary);
+  flex-shrink: 0;
+}
+
+.turnChangeReverted {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--fn-bg-secondary, rgba(0, 0, 0, 0.06));
+  color: var(--fn-text-tertiary);
+  font-size: 12px;
+}
+
+.turnChangeChevronOpen {
+  transform: rotate(90deg);
+}
+
+.turnChangeDir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fn-text-tertiary);
+  font-weight: 400;
+}
+
+.fileChangeRowMain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+
+  > * {
+    flex-shrink: 0;
+  }
+
+  .fileChangeName {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+
+  .turnChangeDir {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+}
+
+.fileChangeRowMain:hover .fileChangeName {
+  color: var(--fn-color-brand);
+}
+
+.turnChangeRowActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 8px;
+}
+
+.turnChangeAction {
+  border: 1px solid var(--fn-border-secondary, #d9d9d9);
+  border-radius: 6px;
+  background: var(--fn-bg-primary);
+  color: var(--fn-text-primary);
+  padding: 3px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.turnChangeAction:hover {
+  color: var(--fn-color-brand);
+  border-color: var(--fn-color-brand);
+}
+
+.turnChangeCard .fileChangeList {
+  width: 100%;
+  align-items: stretch;
+  gap: 0;
+  margin: 0;
+  border-top: 1px solid var(--fn-border-secondary);
+}
+
+.turnChangeCard .fileChangeList > li {
+  width: 100%;
+}
+
+.turnChangeCard .fileChangeRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 14px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+
+  &:not(:last-child) {
+    border-bottom: 1px solid var(--fn-border-secondary);
+  }
+
+  &:hover {
+    background: var(--fn-bg-hover, rgba(0, 0, 0, 0.02));
+    box-shadow: none;
+  }
+}
+
 .processSummaryToggle {
   display: inline-flex;
   align-items: center;
@@ -1330,11 +1802,25 @@
   gap: 6px;
   min-width: 0;
   color: var(--fn-color-brand);
+}
+
+.processLiveDots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
 
   .thinkingDot {
     width: 5px;
     height: 5px;
-    flex-shrink: 0;
+
+    &:nth-child(2) {
+      animation-delay: 0.2s;
+    }
+
+    &:nth-child(3) {
+      animation-delay: 0.4s;
+    }
   }
 }
 
@@ -1472,13 +1958,16 @@
 /* ---------- Message timestamp & usage ---------- */
 .msgTime {
   font-size: 10px;
-  color: var(--fn-text-quaternary);
+  line-height: 1;
+  color: var(--fn-text-tertiary);
   margin-top: 0;
   padding: 0;
+  min-height: 22px;
   user-select: none;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  transition: color 0.2s;
 }
 
 .msgTimeRight {
@@ -1493,12 +1982,42 @@
   flex-wrap: wrap;
   margin-top: 6px;
   padding: 0 4px;
-  opacity: 0.5;
+  opacity: 0.72;
   font-size: 10px;
   transition: opacity 0.2s;
 
-  .messageBubble:hover & {
-    opacity: 0.9;
+  .messageBubble:hover &,
+  .messageBubble:focus-within &,
+  &:hover {
+    opacity: 0.95;
+  }
+
+  .messageBubble:hover & .msgTime,
+  .messageBubble:hover & .msgUsage,
+  .messageBubble:focus-within & .msgTime,
+  .messageBubble:focus-within & .msgUsage,
+  &:hover .msgTime,
+  &:hover .msgUsage {
+    color: color-mix(
+      in srgb,
+      var(--fn-text-secondary) 65%,
+      var(--fn-text-tertiary)
+    );
+    opacity: 1;
+  }
+
+  .messageBubble:hover & .msgCopyBtn:not(:hover),
+  .messageBubble:hover & .msgActionBtn:not(:hover),
+  .messageBubble:focus-within & .msgCopyBtn:not(:hover),
+  .messageBubble:focus-within & .msgActionBtn:not(:hover),
+  &:hover .msgCopyBtn:not(:hover),
+  &:hover .msgActionBtn:not(:hover) {
+    color: color-mix(
+      in srgb,
+      var(--fn-text-secondary) 65%,
+      var(--fn-text-tertiary)
+    );
+    border-color: var(--fn-border-primary);
   }
 }
 
@@ -1508,9 +2027,14 @@
 }
 
 .msgUsage {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
   font-size: 10px;
-  color: var(--fn-text-quaternary);
+  line-height: 1;
+  color: var(--fn-text-tertiary);
   user-select: none;
+  transition: color 0.2s;
 }
 
 .errorDebugRow {
@@ -1557,7 +2081,7 @@
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 2px;
+  gap: 5px;
   margin: 0;
   padding: 0;
 
@@ -1571,7 +2095,8 @@
 
   .msgCopyBtn:hover,
   .msgActionBtn:hover {
-    color: var(--fn-text-primary);
+    color: var(--fn-text-secondary);
+    border-color: var(--fn-border-primary);
     background: var(--fn-bg-hover);
   }
 
@@ -1586,6 +2111,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  box-sizing: border-box;
   width: 22px;
   height: 22px;
   border: 1px solid var(--fn-border-secondary);
@@ -1599,10 +2125,17 @@
     color var(--fn-transition-fast),
     background var(--fn-transition-fast);
   padding: 0;
+  line-height: 0;
   flex-shrink: 0;
 
+  svg {
+    display: block;
+    flex-shrink: 0;
+  }
+
   &:hover {
-    color: var(--fn-text-primary);
+    color: var(--fn-text-secondary);
+    border-color: var(--fn-border-primary);
     background: var(--fn-bg-hover);
   }
 
@@ -1612,3 +2145,11 @@
     opacity: 1;
   }
 }
+
+.turnChangeEmpty {
+  padding: 8px 10px;
+  color: var(--fn-text-tertiary);
+  font-size: 12px;
+}
+
+// The turn diff fills the modal body; align its surface with the modal's

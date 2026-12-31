@@ -35,6 +35,7 @@ const NAV_PERMISSION_CHIPS: readonly {
       "agent_plugins",
       "mbti",
       "memory",
+      "memory_defaults",
     ],
   },
   { key: "channels", labelKey: "nav.channels", permissions: ["channels"] },
@@ -61,7 +62,7 @@ const NAV_PERMISSION_CHIPS: readonly {
   {
     key: "workbench",
     labelKey: "nav.workbench",
-    permissions: ["terminal", "browser"],
+    permissions: ["terminal", "browser", "cloud"],
   },
   {
     key: "remote-desktop",
@@ -103,7 +104,7 @@ const NAV_PERMISSION_CHIPS: readonly {
   {
     key: "admin-plugins",
     labelKey: "nav.adminPlugins",
-    permissions: ["plugins", "plugin_market"],
+    permissions: ["plugins", "themes", "plugin_market"],
   },
   {
     key: "admin-security",
@@ -127,13 +128,23 @@ const NAV_PERMISSION_CHIPS: readonly {
       "tls",
       "captcha",
       "update",
+      "app_config",
     ],
   },
 ];
 
 const DEFAULT_UNGROUPED = ["chat", "experts", "tasks", "token-usage"] as const;
 
+const PLUGIN_APP_PERM_PREFIX = "plugin_app:";
+
+function pluginAppNavKeyFromPerm(permKey: string): string | null {
+  if (!permKey.startsWith(PLUGIN_APP_PERM_PREFIX)) return null;
+  const rest = permKey.slice(PLUGIN_APP_PERM_PREFIX.length);
+  return rest ? `app:${rest}` : null;
+}
+
 const DEFAULT_GROUPS: readonly { id: string; items: readonly string[] }[] = [
+  { id: "apps", items: [] },
   {
     id: "settings",
     items: [
@@ -214,12 +225,24 @@ export function buildPermissionPickerGroups<T extends { key: string }>(
   }
   if (byPerm.size === 0) return [];
 
+  const dynamicNavByKey = new Map<string, T>();
+  for (const item of catalog) {
+    const appNavKey = pluginAppNavKeyFromPerm(item.key);
+    if (appNavKey && !dynamicNavByKey.has(appNavKey)) {
+      dynamicNavByKey.set(appNavKey, item);
+    }
+  }
+
   const placed = new Map<string, string | null>();
   const explicitOrder: string[] = [];
   if (layout) {
     const groupIds = new Set(layout.groups.map((group) => group.id));
     for (const item of layout.items) {
-      if (!NAV_BY_KEY.has(item.key) || item.hidden) continue;
+      if (
+        (!NAV_BY_KEY.has(item.key) && !dynamicNavByKey.has(item.key)) ||
+        item.hidden
+      )
+        continue;
       const groupId =
         item.group && groupIds.has(item.group) ? item.group : null;
       placed.set(item.key, groupId);
@@ -242,6 +265,9 @@ export function buildPermissionPickerGroups<T extends { key: string }>(
   for (const key of DEFAULT_UNGROUPED) {
     if (!placed.has(key)) push(null, key);
   }
+  for (const appNavKey of dynamicNavByKey.keys()) {
+    if (!placed.has(appNavKey)) push("apps", appNavKey);
+  }
   for (const group of DEFAULT_GROUPS) {
     for (const key of group.items) {
       if (!placed.has(key)) push(group.id, key);
@@ -257,6 +283,11 @@ export function buildPermissionPickerGroups<T extends { key: string }>(
       chips = [];
     };
     for (const navKey of navKeys) {
+      const dynamicApp = dynamicNavByKey.get(navKey);
+      if (dynamicApp) {
+        chips.push({ kind: "permission", item: dynamicApp });
+        continue;
+      }
       const nav = NAV_BY_KEY.get(navKey);
       if (!nav) continue;
       if (nav.permissions.length === 0) {
@@ -323,9 +354,10 @@ export function buildPermissionPickerGroups<T extends { key: string }>(
     });
   }
 
-  const covered = new Set(
-    NAV_PERMISSION_CHIPS.flatMap((item) => item.permissions),
-  );
+  const covered = new Set([
+    ...NAV_PERMISSION_CHIPS.flatMap((item) => item.permissions),
+    ...[...dynamicNavByKey.values()].map((item) => item.key),
+  ]);
   const orphans = catalog.filter(
     (item, index) =>
       !covered.has(item.key) &&

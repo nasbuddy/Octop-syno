@@ -49,9 +49,9 @@ help:
 	@echo "  publish-test     Build + upload to TestPyPI"
 	@echo ""
 	@echo "Development targets:"
-	@echo "  dev              Start frontend + backend dev servers"
+	@echo "  dev              Start frontend + backend with auto-reload"
 	@echo "  dev-frontend     Start Vite dev server only"
-	@echo "  dev-backend      Start octop run only"
+	@echo "  dev-backend      Start backend with auto-reload"
 	@echo ""
 	@echo "Online-deps targets (local Octop source + PyPI harness components):"
 	@echo "  install-online   Create .venv-online: Octop editable + harness-* from PyPI"
@@ -97,7 +97,8 @@ build-frontend:
 	@echo "[build-frontend] Installing npm dependencies..."
 	cd $(DASHBOARD_DIR) && npm ci
 	@echo "[build-frontend] Building dashboard (output: $(DASHBOARD_DEST))..."
-	cd $(DASHBOARD_DIR) && NODE_ENV=production NODE_OPTIONS="--max-old-space-size=2048" npm run build
+	# Render peaks above 2GB (Full GC, then OOM at 2048 on GitHub runners).
+	cd $(DASHBOARD_DIR) && NODE_ENV=production NODE_OPTIONS="--max-old-space-size=4096" npm run build
 	@echo "[build-frontend] Done."
 
 .PHONY: build-wheel
@@ -155,12 +156,14 @@ publish-test:
 
 # ─── Development ─────────────────────────────────────────────────────────────
 
+DEV_BACKEND := $(RUN) watchfiles --filter python "octop run" src/octop
+
 .PHONY: dev
 dev:
 	@echo "[dev] Starting frontend and backend dev servers (Ctrl-C to stop both)..."
 	@trap 'kill 0' SIGINT; \
 	(cd $(DASHBOARD_DIR) && npm run dev) & \
-	($(RUN) octop run) & \
+	($(DEV_BACKEND)) & \
 	wait
 
 .PHONY: dev-frontend
@@ -169,7 +172,7 @@ dev-frontend:
 
 .PHONY: dev-backend
 dev-backend:
-	$(RUN) octop run
+	$(DEV_BACKEND)
 
 # ─── Online-deps dev (local Octop source + PyPI harness components) ───────────
 # Keeps a dedicated .venv-online alongside .venv. Octop itself is installed
@@ -251,10 +254,25 @@ precommit: format-all lint typecheck test-affected
 # silently run zero tests. The patch in conftest.py / tests/support/
 # testmon_staged_changes.py redirects detection to `git diff HEAD` (staged +
 # unstaged) so the gate actually fires on a commit's changes.
+# Max tests testmon may run single-process before falling back to parallel test-fast.
+TESTMON_MAX_SELECTED ?= 300
+
 .PHONY: test-affected
 test-affected:
-	@echo "[test] pytest (testmon: only tests affected by changes)..."
-	$(RUN) pytest --testmon
+	@if [ ! -f .testmondata ]; then \
+		echo "[test] .testmondata missing — running parallel test-fast (-n $(PYTEST_JOBS))..."; \
+		$(RUN) pytest -n $(PYTEST_JOBS) -m "not live and not slow"; \
+	else \
+		selected=$$($(RUN) pytest --testmon --collect-only -q 2>/dev/null | grep -c '::' || true); \
+		selected=$${selected:-0}; \
+		if [ "$$selected" -gt "$(TESTMON_MAX_SELECTED)" ] 2>/dev/null; then \
+			echo "[test] testmon baseline stale ($$selected > $(TESTMON_MAX_SELECTED) tests) — falling back to parallel test-fast (-n $(PYTEST_JOBS))..."; \
+			$(RUN) pytest -n $(PYTEST_JOBS) -m "not live and not slow"; \
+		else \
+			echo "[test] pytest (testmon: $$selected affected tests)..."; \
+			$(RUN) pytest --testmon; \
+		fi; \
+	fi
 
 # ─── Quality (frontend) ──────────────────────────────────────────────────────
 

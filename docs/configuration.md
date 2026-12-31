@@ -16,6 +16,7 @@ on first server start (or by `octop init` / `octop run`).
 │   └── jwt_secret           # 32-byte random; rotate with `octop admin rotate-jwt-secret`
 ├── agents/<agent_id>/       # per-agent workspace (LangGraph state, attachments, …)
 ├── plugins/                 # installed third-party plugins
+├── themes/<id>/             # custom frontends (theme.json + static entry); see docs/themes.md
 ├── ssl/                     # self-signed certs when `octop run --ssl` is used without --cert/--key
 ├── logs/                    # rotating log files (when `octop service start` writes a logfile)
 └── octop.log                # default foreground log path
@@ -61,6 +62,28 @@ serialize inference. Switching the model or `OCTOP_HOME`, or deleting the cached
 model, releases the resident session. Knowledge indexing processes one document
 at a time; large imports continue in the background.
 
+Knowledge search and graph extraction share one semantic plan per indexed
+document. The indexer respects sections, fenced code and natural paragraphs.
+It embeds distinct base chunks once per document per indexing run. The chunk
+size is an upper limit of up to 1,200 characters. Long blocks prefer line and
+sentence breaks. Forced splits use the configured overlap, scaled proportionally
+if the configured size exceeds 1,200 characters.
+
+Within a section, adjacent prose chunks start different groups when cosine
+similarity is below 0.55 for BGE-small-zh-v1.5 or 0.25 for other models.
+These cutoffs are heuristics. Groups are capped at 1,200 characters.
+SQLite and pgvector save membership and source positions with each chunk.
+Search ranks each group by its strongest member before the top-k cutoff.
+The reranker sees the grouped text. When space is tight the chat context
+prioritizes the matching chunks over neighboring text.
+
+The graph reads the saved groups directly. Building or retrying a graph
+makes no embedding requests. Entity and relation extraction still uses the
+configured language model and may incur charges. Indexing costs can change
+with the number and lengths of the new chunks, even without a graph.
+Existing documents keep their stored chunks until reindexed. Reindexing
+runs the embedding model again.
+
 On Linux, `octop service start` and `octop service restart` install/update
 `octop.service.d/15-resource-limits.conf` alongside the existing service unit.
 The main unit, custom `ExecStart`, service user, and other drop-ins are preserved.
@@ -103,7 +126,9 @@ on each start. Schema (`OctopConfig` in `octop/config.py`):
   "login_lockout_seconds": 900,
   "cors_origins": [],
   "default_timezone": "Asia/Shanghai",
+  "inject_current_time": true,
   "enable_dashboard": true,
+  "theme": "default",
   "enable_api_docs": false,
   "require_setup_password": true,
   "max_upload_mb": 100,
@@ -137,6 +162,11 @@ Notes:
   scheduling, and harness. Legacy `cron_timezone` in `config.json` and
   `OCTOP_CRON_TIMEZONE` are still accepted; the new key/env wins when both
   are set.
+- With a Harness version supporting `inject_current_time`, regular chat requests
+  include the turn start date, weekday, local time and UTC offset in the configured
+  timezone. The note stays out of chat history. Set `inject_current_time` to
+  `false` to disable the note while keeping the `current_time` tool available.
+  Older Harness versions (including 1.0.16) ignore this setting.
 - `database.password`: when the wizard configures PostgreSQL via discrete
   fields, this **may** be written into `config.json` (convenient for local
   first-run). In production, prefer using only `OCTOP_DATABASE_PASSWORD` or
@@ -155,6 +185,11 @@ Notes:
   impose their own body-size limit (for example nginx
   `client_max_body_size`). Agent workspace file upload, plugin ZIPs,
   and backup archives use separate limits and are not this setting.
+- `theme` selects the frontend served at `/` and by the desktop app.
+  `default` is the dashboard shipped with Octop. Custom themes live in
+  `~/.octop/themes/<id>/`. A missing or incompatible id is kept and `/`
+  returns an error page; it does not fall back to `default`. Dashboard
+  **Application Settings → Themes** is the admin UI. See [docs/themes.md](themes.md).
 - `plugins.<id>.enabled` is the **global** plugin switch (Dashboard Admin →
   Plugins). Bundled plugins are copied into `~/.octop/plugins/` on init and
   server start with `enabled: false`. `bundled_plugins_seeded` lists ids
@@ -167,7 +202,7 @@ Each variable, when set, takes precedence over the matching key in
 
 | Variable | Type | Default | Effect |
 |----------|------|---------|--------|
-| `OCTOP_HOME` | path | `~/.octop` | Install root (DB, secrets, workspaces, plugins) |
+| `OCTOP_HOME` | path | `~/.octop` | Install root (DB, secrets, workspaces, plugins, themes) |
 | `OCTOP_BIND_HOST` | string | `127.0.0.1` | Listen address (use `0.0.0.0` for LAN access) |
 | `OCTOP_PORT` | int | `8088` | Listen port (`0`–`65535`; `0` asks the OS for a free port) |
 | `OCTOP_LOG_LEVEL` | string | `info` | One of `debug` `info` `warning` `error` |
@@ -184,11 +219,15 @@ Each variable, when set, takes precedence over the matching key in
 | `OCTOP_CAPTCHA_CAM_SECRET_KEY` | string | empty | Tencent only: CAM API SecretKey; never logged; `GET /api/envs` redacts it |
 | `OCTOP_CAPTCHA_V3_MIN_SCORE` | float | `0.5` | Minimum `recaptcha-v3` score; admin UI is read-only |
 | `OCTOP_DEFAULT_TIMEZONE` | IANA tz | `Asia/Shanghai` | Default timezone for display, scheduling, and harness (`cron_timezone` / `OCTOP_CRON_TIMEZONE` still accepted) |
+| `OCTOP_INJECT_CURRENT_TIME` | bool | `true` | Include a local time reference in each chat turn on supported Harness versions |
 | `OCTOP_CORS_ORIGINS` | comma-sep list | empty | Permitted CORS origins for the dashboard / external callers |
 | `OCTOP_ENABLE_DASHBOARD` | bool | `true` | Serve the built React SPA at `/` |
+| `OCTOP_THEME` | string | unset | Override `config.json` `theme` for this process. Unset leaves the file value |
 | `OCTOP_ENABLE_API_DOCS` | bool | `false` | Expose Scalar API docs at `/api/docs` |
 | `OCTOP_REQUIRE_SETUP_PASSWORD` | bool | `true` | Require wizard password during initial setup |
 | `OCTOP_MAX_UPLOAD_MB` | int | `100` | Max upload size in MiB for chat attachments, IM inbound, and knowledge documents (1–1024) |
+| `OCTOP_SSRF_ALLOWLIST` | comma-sep list | empty | Outbound targets that may be private / LAN addresses for voice providers, OAuth MCP discovery and token calls, and other guarded probes: host names (`whisper.corp`), `.suffix` domains (`.lan`) or CIDRs (`192.168.1.0/24`). Targets are still resolved and pinned to the checked IP. Listing a name trusts its DNS answers. Empty keeps the default public-https-only policy |
+| `OCTOP_SSRF_ALLOW_HTTP` | bool | `false` | Let targets in `OCTOP_SSRF_ALLOWLIST` use plain `http`; everything else stays https-only |
 | `OCTOP_DATABASE_URL` | string | empty | Full DSN — overrides the `OCTOP_DATABASE_*` fields below |
 | `OCTOP_DATABASE_DRIVER` | `sqlite` \| `postgresql` | `sqlite` | Storage backend |
 | `OCTOP_DATABASE_SQLITE_PATH` | path | `octop.db` | SQLite file path (relative to `OCTOP_HOME` unless absolute) |
@@ -204,16 +243,30 @@ Each variable, when set, takes precedence over the matching key in
 | `OCTOP_AGENT` | string | empty | Default `--agent` for CLI subcommands |
 | `OCTOP_SERVICE_MODE` | `systemd` \| `launchd` | auto | Override the service backend (used by `octop service`) |
 | `OCTOP_SERVICE_SCOPE` | `user` \| `system` | auto | systemd `--user` vs system unit (Linux only) |
+| `OCTOP_PORTAL_ORIGIN` | origin | `https://octop.cloud` | Plugin and expert catalog origin. No path. Empty disables the remote catalog. See [private market](private-market.md) |
+| `OCTOP_MARKET_REMOTE_ORIGIN` | origin | `https://download.octop.cloud` | Origin allowed for market archive `download_url` values. Any path on that origin is accepted. The variable itself has no path. See [private market](private-market.md) |
+| `SKILL_MARKET_ORIGIN` | origin | `https://api.skillhub.cn` | Skill search, rankings, and per-skill zip download. No path. Empty keeps the default. See [skill market](skill-market.md) |
+| `SKILLSET_ORIGIN` | origin | `https://api.skillhub.cn` | Skillset detail and skillset package used when importing a skill package. No path. Empty keeps the default. See [skill market](skill-market.md) |
 
 Invalid integer values are logged and ignored — the on-disk default
 remains in effect. `database_env_configured()` returns `True` when any
 `OCTOP_DATABASE_*` is set, which lets `OctopServer.start()` pick the
 configured backend at boot.
 
-**Docker Compose:** put `OCTOP_DATABASE_*` in `docker/.env` *and* ensure
-they are listed under `environment:` in `docker/docker-compose.yml`
+**Docker Compose:** put `OCTOP_DATABASE_*` in `deploy/docker/.env` *and* ensure
+they are listed under `environment:` in `deploy/docker/docker-compose.yml`
 (Compose uses `.env` for interpolation only; unset keys do not enter the
 container). Writing the same keys to the mounted `~/.octop/env` also works.
+
+When `database.driver` is `postgresql`, skill-package sources and knowledge-base
+originals are stored in that same database (`public.skill_package_files` and
+`public.knowledge_files`), and knowledge vectors use pgvector
+(`public.knowledge_chunks`). Names sit next to `skill_packages` and
+`knowledge_bases`. SQLite keeps the local `skill-packages/` and
+`knowledge/` directories. The `vector` extension is not created by Octop
+migrations; enable it with `deploy/docker/postgres/init-vector.sql` or
+`CREATE EXTENSION vector` before indexing knowledge. There is no sqlite→PostgreSQL
+content migration in this release — pick the driver at install time.
 
 ### Agent memory vs control plane
 
@@ -236,8 +289,28 @@ no automatic SQLite→PG memory data migration.
 
 PostgreSQL **extensions** (e.g. `vector`) are instance-level ops, not
 control-plane migrations. Local compose enables `vector` via
-`docker/postgres/init-vector.sql`; managed databases need a DBA /
+`deploy/docker/postgres/init-vector.sql`; managed databases need a DBA /
 provider toggle. See [ADR 002](./adr/002-database-backends.md).
+
+### Scheduled SQLite checkpoint backups
+
+These settings require a Harness build with the scheduled backup policy below.
+
+Harness attempts a whole-database backup before the first scheduled cleanup
+with eligible checkpoints. The default `OCTOP_CHECKPOINT_BACKUP_BEFORE_PRUNE=first`
+writes `memory.sqlite.pre-prune.bak` alongside the database. If free space is
+less than the database plus WAL and 10% headroom, or if the backup fails,
+cleanup continues and a warning is logged. The adjacent
+`memory.sqlite.pre-prune.done` marker records when the attempt completed and
+its result. Remove the marker to allow another attempt the next time there are
+eligible checkpoints.
+
+Set `OCTOP_CHECKPOINT_BACKUP_BEFORE_PRUNE=always` (or `1`, `true`, `on`, or
+`yes`) to replace the backup before each cleanup and defer checkpoint pruning
+if it cannot be written. Set it to `off` (or `0`, `false`, or `no`) to
+disable backup creation. Unrecognized values fall back to `first` with a warning.
+`OCTOP_CHECKPOINT_BACKUP_KEEP_DAYS` defaults to 7. Set it to 0 to disable
+automatic expiration. Expiration leaves the marker in place.
 
 ## First-boot wizard
 
@@ -258,6 +331,20 @@ step; password verification works without a pool. The modern flow uses
 `GET /api/setup/status` returns `setup_required`, wizard password fields,
 plus `database_bound` / `database_driver`. `setup_lockdown` middleware
 blocks non-setup routes until the wizard completes.
+
+With `OCTOP_REQUIRE_SETUP_PASSWORD=false` there is no CLI password; the
+dashboard learns this from `wizard_password_required` and skips both that
+step and the password fields of the admin step. `POST /api/setup/initial-admin`
+then accepts a body without `password` and mints an unguessable one, so the
+row keeps a real hash while the JWT returned by the same call is the actual
+credential. The desktop shell pins that variable for the sidecar it owns, and
+neither `~/.octop/env` nor `PUT /api/envs` can override it while it runs.
+
+Because nobody knows that password, the shell also holds a device credential
+(encrypted per-install secret at `<OCTOP_HOME>/desktop-device.json`) and
+exchanges it for a fresh JWT at `POST /api/auth/device/token` when the session
+expires, so `OCTOP_ACCESS_TOKEN_TTL` stays at its default `86400` instead of
+being stretched. See `desktop/README.md` → *Accounts (no sign-in wall)*.
 
 For unattended installs, use `octop init --yes` with
 `OCTOP_ADMIN_USERNAME` / `OCTOP_ADMIN_PASSWORD` (and
@@ -280,13 +367,14 @@ Per-agent provider credentials (e.g. API keys) live in the SQLite
 `providers` table and are surfaced through
 `infra/connectors/credential_crypto.py` for connector OAuth flows.
 
-## Optional segmented history archive
+## Retired segmented history archive
 
-`history_v2_enabled` defaults to `false`; enable it with
-`OCTOP_HISTORY_V2_ENABLED=true`.
-This switch only affects the write format of the next complete turn —
-once disabled, turns already saved in the new format are still read
-correctly.
-Before enabling, read
-[Segmented history archive & rollback](versioned-history.md), especially
-the version compatibility and backup/restore boundaries it covers.
+Octop ignores the former `history_v2_enabled` and `OCTOP_HISTORY_V2_ENABLED` settings.
+At startup, Octop migrates existing archive messages and supported trajectory events into the
+control-plane database before starting agents. Successful migrations retain the original
+`history_v2.sqlite` and `history_v2.required` with a `.migrated-<timestamp>` suffix.
+If a message or checkpoint anchor cannot be read, startup reports the affected thread and
+leaves the source archive in place so the data can be recovered and migration retried.
+Stop the old server before upgrading an installation with a v2 archive. Keep checkpoint
+retention disabled if the old server must run with the new Harness before migration.
+Restore a system backup containing a v2 archive with the offline backup CLI, then start Octop.

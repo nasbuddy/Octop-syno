@@ -10,11 +10,36 @@ described in [Chat (WebSocket)](#chat-websocket).
 
 ## Authentication
 
+For external Codex memory extraction, the dashboard publishes with
+`PUT /api/memory-mcp/tokens/{token_id}/codex-model?space_id=...&apply=true` using the signed-in user's
+space management session. An opted-in hook calls `POST /api/memory-mcp/codex-config` with its own writable
+Memory bearer token. An empty request object fetches the published mode and revision. Sending
+`applied_revision` acknowledges the matching revision. Terminal status and completed model runs remain separate.
+
+`POST /api/memory-mcp/codex-review` accepts the terminal's captured event IDs and reviews up to three
+independently updateable facts per turn. Each proposed fact carries a standalone assertion and an exact
+quote from its owning user event. Temporary directives and informational questions are skipped.
+A repeated fact appends evidence to the original record. An explicit, evidenced change supersedes the
+previous confirmed value and retains its history. An uncertain change creates a conflict for review. A successful nonempty response includes `candidate_ids` and the first
+`candidate_id` for older uploaders. An empty review returns `status: skipped`. Review credentials and
+existing completed-turn receipts retain their original scope.
+
+The dashboard pins the terminal installer to the octop-memory v1.0.8 release. Writable Codex
+installations opt in with `OCTOP_CODEX_PANEL_SYNC=1` and the dashboard's review URL. A build
+can also supply a matching same-origin wheel with `VITE_CODEX_HARNESS_WHEEL` and a SHA-256
+fragment. Installation commands prompt for a token locally, and manual JSON contains a
+`<TOKEN>` placeholder. Copying setup leaves the current credential active. Explicit rotation
+first resolves the token in the managed space, then returns its replacement once.
+
 | Header | Value |
 |--------|-------|
 | `Authorization` | `Bearer <access_token>` from `POST /api/auth/login` |
 
 Tokens expire after `OCTOP_ACCESS_TOKEN_TTL` seconds (default 24 h).
+An authenticated request renews the token once less than two-thirds of that
+lifetime remains, so active use extends the session from the last renewal.
+Changing the password invalidates outstanding tokens; the change-password
+response returns a replacement in `X-Octop-Access-Token`.
 Rotating the JWT secret (`octop admin rotate-jwt-secret`) invalidates
 every outstanding token immediately. Login attempts are rate-limited
 (`OCTOP_LOGIN_MAX_ATTEMPTS` / `OCTOP_LOGIN_LOCKOUT_SECONDS`); the
@@ -33,7 +58,7 @@ admin can clear the lockout with `POST /api/users/{id}/unlock-login`.
 `/api/auth/login`, `/api/auth/captcha`, `/api/auth/oidc/status`, `/api/auth/oidc/start`,
 `/api/auth/oidc/callback`, `/api/auth/oidc/exchange`, `/api/auth/oauth/status`,
 `/api/auth/oauth/start`, `/api/auth/oauth/callback`, `/api/auth/oauth/exchange`,
-`/api/auth/ldap/status`,
+`/api/auth/ldap/status`, `/api/auth/passkey/status`,
 `/api/connectors/oauth/callback`, and `/api/internal/mcp/*`. All other routes are JWT-gated by
 `api/middleware/jwt_auth.py`; the setup lockdown middleware
 (`api/middleware/setup_lockdown.py`) additionally blocks non-setup
@@ -96,13 +121,14 @@ does not set these headers itself.
 | `PUT`    | `/auth/oauth/providers/{kind}` | admin | Upsert provider config; `client_secret` is write-only; WeCom uses `extra.agent_id` |
 | `POST`   | `/auth/oauth/providers/{kind}/test` | admin | Test provider credentials |
 | `GET`    | `/auth/ldap/status` | public | `{enabled, display_name}` for the login page hint |
+| `GET`    | `/auth/passkey/status` | public | `{passwordless_login}` — whether the login page offers “Sign in with a passkey”. Default `false` until an admin enables it |
 | `GET`    | `/auth/ldap/config` | admin | Directory settings; `bind_password` is never returned (`has_bind_password` instead) |
 | `PUT`    | `/auth/ldap/config` | admin | Upsert directory settings; `bind_password` is write-only (omit to keep the stored one) |
 | `POST`   | `/auth/ldap/config/test` | admin | Service bind + probe of `user_base_dn` → `{ok, detail}` |
 | `POST`   | `/auth/logout` | user | `204` |
 | `GET`    | `/auth/me` | user | `{id, username, role, display_name, locale, ...}` |
 | `PATCH`  | `/auth/me` | user | body `{display_name?, locale?, ...}` |
-| `POST`   | `/auth/change-password` | user | body `{old_password, new_password}` → `204`. Accounts without a local password (directory/SSO-provisioned) get `PASSWORD_NOT_SET` |
+| `POST`   | `/auth/change-password` | user | body `{old_password, new_password}` → `204`, with a replacement access token in `X-Octop-Access-Token`. Outstanding tokens stop working. Accounts without a local password (directory/SSO-provisioned) get `PASSWORD_NOT_SET` |
 | `GET`    | `/health` | public | `{status: "ok", version}` |
 
 ## Users (admin)
@@ -121,7 +147,7 @@ does not set these headers itself.
 
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
-| `GET`    | `/agents` | user | `[{id, agent_id, name, persona_mbti, state, unread_count, ...}]` |
+| `GET`    | `/agents` | user | `[{id, agent_id, name, persona_mbti, state, unread_count, last_active, ...}]` — `last_active` is this user's latest thread touch (unix seconds), or `null` |
 | `POST`   | `/agents` | user | body `{name, persona_mbti?, default_model?, system_prompt?, description?, icon?, template_name?, config?}` → `201` |
 | `GET`    | `/agents/{id}` | owner | full agent row |
 | `PATCH`  | `/agents/{id}` | owner | body subset of create body |
@@ -135,6 +161,19 @@ does not set these headers itself.
 | `GET`    | `/agents/{id}/tool-settings` | owner | built-in + installed plugin tools with enable / disableable / available flags |
 | `PUT`    | `/agents/{id}/tool-settings` | owner | body `{disabled_builtin: string[], plugins?}` — persists denylist + plugin flags (hot-sync, no reload) |
 | `PATCH`  | `/agents/{id}/tool-settings/{tool_name}` | owner | body `{enabled, source, plugin_id?}` — toggle one tool (hot-sync) |
+
+Create and patch accept the same per-expert runtime fields the dashboard shows
+under advanced options (`max_iters`, sampling, `compaction`, tool-call limit,
+model retry, tool retry). They are stored on the agent and returned as
+top-level fields, not inside `config`. Omit a field to keep its default;
+send `null` to clear a stored override.
+
+Tool calls in one user turn default to 40 (`tool_call_run_limit`). Reaching
+the cap ends that turn. `tool_call_limit_enabled: false` removes the cap.
+Model retry defaults to on, 2 extra attempts, 1s–60s, and fails the turn when
+exhausted. Tool retry defaults to on, 5 extra attempts, 1s–60s, and only
+retries a tool that raises; the error is then handed back to the model.
+These middleware settings apply the next time the expert starts.
 
 ## Skills and skill packages
 
@@ -253,6 +292,21 @@ plugin returns a large `octop_ui` payload, the backend offloads the envelope's
 | `POST`   | `/agents/{aid}/channels/{platform}/bot-creator/poll` | owner | poll progress |
 | `POST`   | `/agents/{aid}/channels/{platform}/bot-creator/stop` | owner | stop an in-flight bot creator |
 
+## Application branding
+
+| Method | Path | Auth | Notes |
+|--------|------|------|-------|
+| `GET` | `/branding` | public | Returns `page_title` (empty for the default), `show_version`, `revision` (empty for built-in artwork), and independent `mark`, `light`, `dark` and `use_mark` flags. Available before setup. |
+| `GET` | `/branding/image?slot=mark` | public | Normalized PNG for `mark`, `light`, `dark`, `apple`, `pwa`, or `maskable`. Unconfigured slots return 404. |
+| `GET` | `/branding/manifest.webmanifest` | public | Web app manifest with versioned icons. |
+| `PUT` | `/admin/app-config/branding` | `app_config` | Multipart form with `show_version`, optional `mark`, `light` and `dark` files (static PNG/JPEG/WebP, up to 2 MiB and 4096 × 4096 each). Use 1:1 for the main logo and 753:289 for both wordmarks after EXIF orientation. Omitted files are kept. Repeat `clear` for any slot or send `reset=true` to restore all built-in images. Set `use_mark=true` to explicitly use the main logo only for missing wordmarks. |
+
+In App Config, the dashboard opens a local editor if the selected image does not match its frame. Both wordmarks use the built-in 753 × 289 px canvas. The main logo uses a square frame. All three editors open and reset with the whole image centered. Use the slider, minus and plus buttons, mouse wheel or a two-finger pinch to zoom. Drag or use the arrow keys to move the image. Empty space is transparent and content outside the frame is cropped. You can adjust any newly selected image before saving. Applying a crop only updates the preview. Saving branding sends the resulting image and discards the local editing draft. To change the crop after saving, select the original file again. Direct API clients must supply images with the required aspect ratios.
+
+The optional `page_title` form field sets the public browser tab title, including on the sign-in page. It accepts a single line of plain text up to 64 Unicode code points after trimming. Omit the field to preserve the current title or send an empty string to restore Octop. Resetting logos preserves the title. Shared conversations keep their own title and append the custom title when set.
+
+Version visibility controls the navigation and startup display. With the version hidden, the desktop wordmark aligns with the navigation icons and the fold button lines up with the chat toggle. The mobile wordmark remains centered. Update management, diagnostics, and API version reporting remain available.
+
 ## Cron
 
 | Method | Path | Auth | Notes |
@@ -262,6 +316,8 @@ plugin returns a large `octop_ui` payload, the backend offloads the envelope's
 | `GET`    | `/settings/hitl` | user | `{enabled, tool_guard_require_approval, show_approval_ui}` — `show_approval_ui` is true when tool HITL is on or command guard is `require_approval` |
 | `GET`    | `/settings/captcha` | `captcha` | `{active, available, providers, source, v3_min_score}`; secrets omitted |
 | `PUT`    | `/settings/captcha` | `captcha` | merge `{active?, providers?}`; empty secret keeps ciphertext; `null` removes a pair |
+| `GET`    | `/settings/webauthn` | `captcha` | `{rp_id, origins, passwordless_login}`; `passwordless_login` defaults to `false` |
+| `PUT`    | `/settings/webauthn` | `captcha` | merge `{rp_id?, origins?, passwordless_login?}`; omitted fields keep the stored value |
 | `GET`    | `/cron/settings` | user | compat alias of `/settings/timezone` |
 | `GET`    | `/agents/{aid}/cron/examples` | agent access | `{task_examples}` from workspace `.octop/manifest.json` (`{zh,en}` string arrays, display-normalized to 3 or 6); `null` if the field is absent (dashboard keeps default cards). Prefer `GET /agents/{aid}/chat/welcome` which includes the same field. |
 | `GET`    | `/agents/{aid}/cron` | owner only | list cron rows; non-owners (including admin) get `[]` |
@@ -281,7 +337,10 @@ in the list. If the process is down for more than 24 hours past that
 time and the job never ran, `last_status` is `missed` and the job is
 disabled. `prompt` must be non-empty and ≤ 2000 characters. `name` is
 an optional display label; when omitted, the server derives one from
-`prompt`.
+`prompt`. `session_key` omitted or `latest` uses the owner's Dashboard
+channel and, on each run, that channel's most recent conversation.
+`thread:{thread_id}` pins the job to that conversation. `fresh_thread`
+starts a new conversation on the channel and ignores the history pin.
 
 ## Providers
 
@@ -292,6 +351,9 @@ an optional display label; when omitted, the server derives one from
 | `PATCH`  | `/providers/{id}` | owner | body subset → updated row |
 | `DELETE` | `/providers/{id}` | owner | `204` (refuses if any agent references it) |
 | `POST`   | `/providers/{id}/test` | user | `{ok, latency_ms?, error?}` (one-token ping with 10 s timeout) |
+| `GET`    | `/admin/providers/magpie/discovery` | providers | Local Magpie hello on the Octop host. `{available, base_url, version}`. Misses stay `available: false` and omit the upstream body. No URL parameter. |
+| `POST`   | `/admin/providers/fetch-models` | providers | OpenAI-compatible `GET /models` for a draft. Magpie responses keep model ids and optional capability fields. |
+| `POST`   | `/admin/providers/codex-oauth/sync-models` | providers | Refresh the saved ChatGPT catalog for the signed-in account. Sign-in also runs this sync. New models start enabled, existing toggles are preserved, and retired models are removed. Returns `{ok, total, enabled, added, removed, changed}` on success. On discovery failure or an empty result, returns `{ok: false, reason}` and keeps the saved catalog. |
 | `POST`   | `/admin/providers` | admin | same body as user POST; row has `user_id = NULL` |
 | `PATCH`  | `/admin/providers/{id}` | admin | as user PATCH but works on shared rows |
 | `DELETE` | `/admin/providers/{id}` | admin | `204` |
@@ -386,13 +448,36 @@ Bundled experts live in `src/octop/infra/agents/experts/library/`
 | `GET`    | `/agents/{aid}/heartbeat-config` | owner | read heartbeat YAML |
 | `PUT`    | `/agents/{aid}/heartbeat-config` | owner | write heartbeat YAML |
 | `GET`    | `/agents/{aid}/memory/daily` | owner | list daily memory files |
+| `GET`/`PUT` | `/agents/{aid}/memory/extract-config` | owner/admin | Read/update memory runtime and extraction options. `aux_model_mode` and `extract_rules_mode` independently accept `inherit` or `custom`. Omitted fields keep their values. A legacy `aux_model: null` leaves the selection unchanged. Explicit `custom` with a null model follows the expert’s chat model. For a selected extraction model such as HY4, `extract_thinking: "auto"` or `"off"` uses the provider’s request-body switch when available. Explicit `extract_extra_body` values take priority. |
+| `GET`/`PUT` | `/settings/memory-defaults` | `memory_defaults` | Read or patch the global `aux_model`, `extract_keep_rules` and `extract_skip_rules`. The caller must have access to a newly selected model. On save, `affected_agent_count` counts enabled experts inheriting a changed setting, including stopped experts that will pick it up when started. |
 | `GET`/`PUT` | `/agents/{aid}/memory/strong` | owner | read/edit user-maintained MEMORY.md, including for stopped agents; new sessions snapshot full content once, existing sessions keep their snapshot |
 | `GET`/`PUT` | `/agents/{aid}/memory/user` | owner | read/edit user-maintained USER.md with the same session snapshot policy; distinct from the derived profile |
 | `GET` | `/agents/{aid}/memory/manual-review` | owner | read persisted reconciliation status against current documents; no model call or memory mutation |
 | `POST` | `/agents/{aid}/memory/manual-review` | owner | reconcile saved USER.md + MEMORY.md against up to 100 unchecked atoms; duplicates remain stored, proven conflicts retire the old atom and create a replacement review candidate with evidence |
 | `GET`    | `/agents/{aid}/memory/daily/{filename}` | owner | read one daily memory |
 | `DELETE` | `/agents/{aid}/memory/daily/{filename}` | owner | delete one daily memory |
+| `GET`/`PUT` | `/agents/{aid}/proactive-care` | owner/admin | Read or save the care schedule and generation settings |
 | `GET`/`POST` | `/memory/...` | user | memory API (dashboard memory tab) |
+
+For proactive care, `model_ref` accepts an enabled `provider/model` or `null` to
+follow the effective memory extraction model (expert override or global default).
+If unset, unavailable or unauthorized, the authorized chat default or automatic
+route is used. A pinned care model that loses access stops the round. The
+response includes `default_model_ref` for the inherited selection. Only the
+model is inherited. Reasoning and timeout are specific to care. Set `reasoning_effort` to `auto`, to `disabled` if the model supports
+switching reasoning off, or to one of its advertised efforts.
+`generation_timeout_seconds` is an integer from 1 to 3600 and defaults to 30
+per attempt. A generation timeout gets one more attempt in the same round
+while delivery is still appropriate. Empty visible text ends the round before
+any message or push record is written. Clients sending only the schedule
+preserve previously saved generation settings.
+
+The extraction-config API accepts independent `memory_capture_enabled` and
+`memory_recall_inject_enabled` booleans. Both default to `true`: set the first to
+`false` to stop automatic conversation-event capture, or the second to `false` to
+stop automatically injecting recalled memory into model context. These switches
+do not disable explicit memory tools. Check `supported_call_options` before using
+them with an older harness; unsupported options are not forwarded to its config.
 
 ### Manual document reconciliation
 
@@ -471,6 +556,9 @@ this gate at production: it creates test namespaces and a temporary failure trig
 |--------|------|------|-------|
 | `GET`    | `/acp` | user | current user's global runner list |
 | `PUT`    | `/acp` | user | replace global runners |
+| `POST`   | `/acp/probe` | admin | probe command + ACP initialize; returns host install script and Octop prompt |
+| `POST`   | `/acp/ask` | admin | send `who are you?` over ACP and return the reply text |
+| `POST`   | `/acp/install` | admin | best-effort install of a built-in runner, then probe again |
 | `GET`    | `/acp/{runner_name}` | user | one runner |
 | `PUT`    | `/acp/{runner_name}` | user | upsert one runner |
 | `DELETE` | `/acp/{runner_name}` | user | delete a custom runner (built-ins are protected) |
@@ -528,10 +616,34 @@ for non-`/` paths.
 | `GET`    | `/connectors/oauth/pending/{state_id}` | user | poll the OAuth result |
 
 Custom MCP OAuth (streamable HTTP, public HTTPS URL only): Octop discovers the authorization
-server from the MCP URL (401 / RFC 9728 protected-resource metadata), requires dynamic client
-registration (DCR), stores encrypted tokens in the custom MCP spec, and injects `Authorization:
+server from the MCP URL (401 / RFC 9728 protected-resource metadata), registers a client
+dynamically (DCR), stores encrypted tokens in the custom MCP spec, and injects `Authorization:
 Bearer` when loading tools. Loopback and LAN MCP URLs may use HTTP and do not use remote OAuth
 discovery.
+
+When the authorization server has no DCR, the probe answers `oauth.client_required: true` and the
+server needs a pre-registered client in its spec:
+
+```json
+{
+  "transport": "streamable_http",
+  "url": "https://mcp.example.com/mcp",
+  "oauth_client": {
+    "client_id": "…",
+    "client_secret": "…",
+    "scope": "read write",
+    "authorization_endpoint": "https://auth.example.com/authorize",
+    "token_endpoint": "https://auth.example.com/token"
+  }
+}
+```
+
+Only `client_id` is required. `client_secret` is write-only: responses carry
+`has_client_secret` instead, and omitting the field on save keeps the stored secret. `scope`
+overrides the scopes the server advertises. The two endpoints go together and replace discovery,
+for servers that publish no metadata; both must be public HTTPS URLs. Register
+`<public base>/api/connectors/oauth/callback` as the redirect URI of the OAuth app. Changing
+the client drops the stored tokens, so the server asks for authorization again.
 
 ## Internal MCP (octop-harness agents)
 
@@ -591,6 +703,10 @@ instead of `streamable_http`.
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
 | `GET`/`PUT` | `/admin/observability` | admin | Langfuse configuration (host, project, env) |
+| `GET`/`PUT` | `/admin/observability/cls` | `observability` | Read or save CLS configuration (`aksk` or `api_key`). Optional [`metadata`](cli.md#custom-cls-trace-fields) replaces custom span fields. Omit to preserve them on the same topic, or pass `{}` to clear. |
+| `POST` | `/admin/observability/cls/api-keys` | `observability` | Create a CLS AgentObs API Key (`CreateApiKey`) for an application |
+| `GET` | `/admin/observability/cls/effective` | `observability` | Masked CLS settings, including deployment settings when `active_backend=cls_env` |
+| `POST` | `/admin/observability/cls/effective/test` | `observability` | Probe the configured Trace Topic from the server, using the same source as the effective settings view |
 | `GET`    | `/admin/security` | admin | global security policy |
 | `PUT`    | `/admin/security` | admin | update global policy |
 | `GET`    | `/admin/security/tool-guard/rules` | admin | active command guard rules |
@@ -675,7 +791,8 @@ dashboard mirrors every code under `apiErrors.*` in
 
 | Code | HTTP | Meaning |
 |------|------|---------|
-| `AUTH_FAILED` | 401 | Bad credentials |
+| `AUTH_FAILED` | 401 | Session token rejected |
+| `INVALID_CREDENTIALS` | 401 | Username or password rejected. The same response is used when the account does not exist. |
 | `TOKEN_EXPIRED` | 401 | JWT past its TTL |
 | `LOGIN_LOCKED` | 423 | Too many failed attempts — wait `login_lockout_seconds` or call `/users/{id}/unlock-login` |
 | `SETUP_REQUIRED` | 409 | Initial admin not yet created (or wizard not finished) |

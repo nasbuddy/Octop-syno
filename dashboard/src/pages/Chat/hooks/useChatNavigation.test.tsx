@@ -7,6 +7,7 @@ import type { Session } from "./useSessions";
 
 const navigateMock = vi.fn();
 const rebindMock = vi.fn().mockResolvedValue({});
+const markReadMock = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("react-router-dom", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>(
@@ -26,19 +27,32 @@ vi.mock("../../../api/modules/octopThreads", () => ({
 
 vi.mock("../../../api/modules/octopAgents", () => ({
   octopAgentsApi: {
-    markRead: vi.fn().mockResolvedValue(undefined),
+    markRead: (...args: unknown[]) => markReadMock(...args),
   },
 }));
 
 type StoreSessionEvent = { kind: string; sessionId: string; agentId?: string };
+type StoreStreamEvent = {
+  kind: string;
+  sessionId: string;
+  cancelled?: boolean;
+};
 const sessionListenerRef: {
   current: ((event: StoreSessionEvent) => void) | null;
+} = { current: null };
+const streamListenerRef: {
+  current: ((event: StoreStreamEvent) => void) | null;
 } = { current: null };
 const invalidateHistoryMock = vi.fn();
 
 vi.mock("./chatStore", () => ({
   getSnapshot: () => ({ messages: [], isStreaming: false }),
-  onStreamEvent: () => () => undefined,
+  onStreamEvent: (listener: (event: StoreStreamEvent) => void) => {
+    streamListenerRef.current = listener;
+    return () => {
+      streamListenerRef.current = null;
+    };
+  },
   onSessionEvent: (listener: (event: StoreSessionEvent) => void) => {
     sessionListenerRef.current = listener;
     return () => {
@@ -201,6 +215,7 @@ describe("useChatNavigation proactive session events", () => {
   beforeEach(() => {
     navigateMock.mockReset();
     rebindMock.mockReset().mockResolvedValue({});
+    markReadMock.mockReset().mockResolvedValue(undefined);
     invalidateHistoryMock.mockReset();
     sessionListenerRef.current = null;
   });
@@ -300,5 +315,70 @@ describe("useChatNavigation proactive session events", () => {
     expect(fetchSessions).not.toHaveBeenCalled();
     expect(invalidateHistoryMock).not.toHaveBeenCalled();
     expect(loadHistory).not.toHaveBeenCalled();
+  });
+
+  it("re-marks the open agent read when a push lands", async () => {
+    const loadHistory = vi.fn().mockResolvedValue(undefined);
+    const fetchSessions = vi.fn().mockResolvedValue([session("thr_open")]);
+    renderWithMocks(loadHistory, fetchSessions);
+
+    await waitFor(() => expect(markReadMock).toHaveBeenCalledWith("agent-a"));
+    markReadMock.mockClear();
+
+    sessionListenerRef.current?.({
+      kind: "sessionsChanged",
+      sessionId: "thr_open",
+      agentId: "agent-a",
+    });
+
+    await waitFor(() => expect(markReadMock).toHaveBeenCalledWith("agent-a"));
+  });
+
+  it("keeps the unread badge while the page is hidden", async () => {
+    const loadHistory = vi.fn().mockResolvedValue(undefined);
+    const fetchSessions = vi.fn().mockResolvedValue([session("thr_open")]);
+    renderWithMocks(loadHistory, fetchSessions);
+
+    await waitFor(() => expect(markReadMock).toHaveBeenCalledWith("agent-a"));
+    markReadMock.mockClear();
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    try {
+      sessionListenerRef.current?.({
+        kind: "sessionsChanged",
+        sessionId: "thr_open",
+        agentId: "agent-a",
+      });
+      await waitFor(() => expect(fetchSessions).toHaveBeenCalled());
+      expect(markReadMock).not.toHaveBeenCalled();
+    } finally {
+      delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
+
+  it("skips fetchSessions on cancelled streamEnd and refreshes on normal streamEnd", async () => {
+    const loadHistory = vi.fn().mockResolvedValue(undefined);
+    const fetchSessions = vi.fn().mockResolvedValue([session("thr_open")]);
+    renderWithMocks(loadHistory, fetchSessions);
+
+    fetchSessions.mockClear();
+
+    streamListenerRef.current?.({
+      kind: "streamEnd",
+      sessionId: "thr_open",
+      cancelled: true,
+    });
+    expect(fetchSessions).not.toHaveBeenCalled();
+
+    streamListenerRef.current?.({
+      kind: "streamEnd",
+      sessionId: "thr_open",
+    });
+    await waitFor(() => {
+      expect(fetchSessions).toHaveBeenCalledWith("thr_open");
+    });
   });
 });

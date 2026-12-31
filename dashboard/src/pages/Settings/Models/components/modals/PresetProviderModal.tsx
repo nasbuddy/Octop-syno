@@ -9,15 +9,23 @@ import { message } from "@/utils/antdMessage";
 import { Download, Zap } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { request } from "../../../../../api/request";
-import { enrichWizardModel } from "../../wizardModelMeta";
+import { enrichWizardModel, inferInputModalities } from "../../wizardModelMeta";
 import type {
   ProviderModel,
   ProviderPreset,
   ProviderRow,
 } from "../../useProviders";
-import { isEmbeddingModel } from "../../useProviders";
+import { isEmbeddingModel, isRerankModel } from "../../useProviders";
 import { CodexOAuthConnect } from "../CodexOAuthConnect";
 import { fetchProviderModels, testProviderDraft } from "../../providerApi";
+import {
+  MAGPIE_LOCAL_API_KEY,
+  MAGPIE_PRESET_ID,
+  isMagpieDefaultBaseUrl,
+  magpieIntegrationExtra,
+  magpieModelFromCatalog,
+} from "../../magpie";
+import { MagpieServerNotice } from "../MagpieServerNotice";
 import { SetupDrawerSteps } from "../SetupDrawerSteps";
 import { ModelListEditor } from "./ModelListEditor";
 import { StreamUsageAdvanced } from "../StreamUsageAdvanced";
@@ -33,6 +41,7 @@ interface PresetProviderModalProps {
 
 interface PresetForm {
   name: string;
+  display_name?: string;
   base_url: string;
   api_key?: string;
   kind: string;
@@ -52,6 +61,9 @@ export function PresetProviderModal({
   const [draftModels, setDraftModels] = useState<ProviderModel[]>([]);
   const [form] = Form.useForm<PresetForm>();
   const isCodexOAuth = preset.auth_method === "codex_oauth";
+  const isMagpie =
+    preset.id === MAGPIE_PRESET_ID || preset.integration === "magpie";
+  const baseUrlValue = Form.useWatch("base_url", form) as string | undefined;
   const embeddingLane =
     preset.purpose === "embedding" || preset.provider_variant === "embedding";
   const apiKey = Form.useWatch("api_key", form) as string | undefined;
@@ -87,7 +99,7 @@ export function PresetProviderModal({
   );
 
   useEffect(() => {
-    if (open) {
+    if (open && !isCodexOAuth) {
       const baseModels: ProviderModel[] = preset.models.map((m) => {
         const meta = enrichWizardModel(m, t);
         const ctx =
@@ -102,7 +114,9 @@ export function PresetProviderModal({
         if (meta.reasoning) entry.reasoning = true;
         if (ctx) entry.context_window = ctx;
         if (meta.max_tokens) entry.max_tokens = meta.max_tokens;
-        if (embeddingLane || m.embedding || m.task === "embedding") {
+        if (isRerankModel(m)) {
+          entry.task = "rerank";
+        } else if (isEmbeddingModel(m, embeddingLane)) {
           entry.embedding = true;
           entry.task = "embedding";
         }
@@ -115,9 +129,26 @@ export function PresetProviderModal({
         base_url: preset.base_url,
         kind: preset.protocol,
         stream_usage: preset.protocol === "openai",
+        ...(isMagpie
+          ? { api_key: preset.default_api_key || MAGPIE_LOCAL_API_KEY }
+          : {}),
       });
     }
-  }, [open, preset, form, t, embeddingLane]);
+  }, [open, preset, form, t, embeddingLane, isMagpie, isCodexOAuth]);
+
+  useEffect(() => {
+    if (!open || !isMagpie) return;
+    const current = (form.getFieldValue("api_key") as string | undefined) || "";
+    if (isMagpieDefaultBaseUrl(baseUrlValue)) {
+      if (!current.trim()) {
+        form.setFieldValue("api_key", MAGPIE_LOCAL_API_KEY);
+      }
+      return;
+    }
+    if (current.trim() === MAGPIE_LOCAL_API_KEY) {
+      form.setFieldValue("api_key", "");
+    }
+  }, [open, isMagpie, baseUrlValue, form]);
 
   const handleFetchModels = async () => {
     if (isCodexOAuth) return;
@@ -134,6 +165,7 @@ export function PresetProviderModal({
         api_key: key,
         base_url: values.base_url?.trim() || preset.base_url,
         name: preset.id,
+        extra_json: isMagpie ? magpieIntegrationExtra() : undefined,
       });
       if (!result.ok) {
         message.error(
@@ -143,12 +175,9 @@ export function PresetProviderModal({
         );
         return;
       }
-      const fetched = (result.models ?? []).filter((m) => {
-        if (!embeddingLane) return true;
-        const id = m.id.toLowerCase();
-        if (id.includes("rerank")) return false;
-        return /embed|bge-|e5-|gte-/.test(id);
-      });
+      const fetched = (result.models ?? []).filter(
+        (m) => !embeddingLane || isEmbeddingModel(m),
+      );
       if (fetched.length === 0) {
         message.info(
           embeddingLane
@@ -160,16 +189,21 @@ export function PresetProviderModal({
       const existingIds = new Set(draftModels.map((m) => m.id));
       const missing: ProviderModel[] = fetched
         .filter((m) => !existingIds.has(m.id))
-        .map((m) => ({
-          id: m.id,
-          name: m.name || m.id,
-          enabled: false,
-          input: ["text"],
-          thinking: null,
-          ...(embeddingLane
-            ? { embedding: true as const, task: "embedding" as const }
-            : {}),
-        }));
+        .map((m) => {
+          if (isMagpie) return magpieModelFromCatalog(m);
+          return {
+            id: m.id,
+            name: m.name || m.id,
+            enabled: false,
+            input: embeddingLane
+              ? ["text"]
+              : inferInputModalities(m.id, m.input),
+            thinking: null,
+            ...(embeddingLane
+              ? { embedding: true as const, task: "embedding" as const }
+              : {}),
+          };
+        });
       if (missing.length === 0) {
         message.info(t("models.fetchModelsNoNew"));
         return;
@@ -198,6 +232,7 @@ export function PresetProviderModal({
     if (!key) {
       return { ok: false, error: t("models.pleaseEnterApiKey") };
     }
+    const model = draftModels.find((m) => m.id === modelId);
     return testProviderDraft({
       name: values.name.trim(),
       kind: preset.protocol,
@@ -206,9 +241,8 @@ export function PresetProviderModal({
       model_id: modelId,
       api_mode: apiMode,
       api_fallback: apiFallback,
-      embedding:
-        embeddingLane ||
-        isEmbeddingModel(draftModels.find((m) => m.id === modelId)),
+      embedding: embeddingLane || isEmbeddingModel(model),
+      rerank: isRerankModel(model ?? { id: modelId }),
     });
   };
 
@@ -239,7 +273,9 @@ export function PresetProviderModal({
         } else {
           message.success(
             t("models.testSuccess", {
-              name: values.name,
+              name:
+                (values.display_name as string | undefined)?.trim() ||
+                values.name,
               time: result.latency_ms ?? 0,
             }),
           );
@@ -265,35 +301,38 @@ export function PresetProviderModal({
     if (isCodexOAuth) return;
     try {
       const values = await form.validateFields();
+      if (isMagpie && draftModels.length === 0) {
+        message.warning(t("models.magpieNoModels"));
+        return;
+      }
       setSaving(true);
 
-      const models = embeddingLane
-        ? draftModels.map((m) => ({
-            ...m,
-            embedding: true,
-            task: "embedding",
-          }))
-        : draftModels;
       await request<ProviderRow>("/admin/providers", {
         method: "POST",
         body: JSON.stringify({
           name: values.name.trim(),
+          display_name:
+            (values.display_name as string | undefined)?.trim() || null,
           kind: preset.protocol,
           base_url: values.base_url?.trim() || null,
           api_key: values.api_key?.trim() || null,
-          models,
+          models: draftModels,
           purpose: embeddingLane ? "embedding" : "chat",
+          ...(isMagpie ? { extra_json: magpieIntegrationExtra() } : {}),
           ...(preset.protocol === "openai" && !embeddingLane
             ? { stream_usage: values.stream_usage !== false }
             : {}),
         }),
       });
+      const shownName =
+        (values.display_name as string | undefined)?.trim() ||
+        values.name.trim();
       message.success(
         embeddingLane
           ? t("models.embeddingProviderCreated", {
-              name: values.name.trim(),
+              name: shownName,
             })
-          : t("models.providerCreatedSimple", { name: values.name.trim() }),
+          : t("models.providerCreatedSimple", { name: shownName }),
       );
       await onSaved();
       onClose();
@@ -301,7 +340,10 @@ export function PresetProviderModal({
       if (err && typeof err === "object" && "errorFields" in err) return;
       const msg =
         err instanceof Error ? err.message : t("models.createFailedSimple");
-      if (typeof msg === "string" && msg.includes("UNIQUE")) {
+      if (
+        typeof msg === "string" &&
+        (msg.includes("UNIQUE") || msg.includes("PROVIDER_NAME_TAKEN"))
+      ) {
         message.error(t("models.presetNameExists"));
       } else {
         message.error(msg);
@@ -353,6 +395,7 @@ export function PresetProviderModal({
       ) : (
         <>
           <SetupDrawerSteps current={setupStep} />
+          {isMagpie ? <MagpieServerNotice /> : null}
           <Form form={form} layout="vertical">
             <Form.Item
               name="name"
@@ -362,6 +405,14 @@ export function PresetProviderModal({
               <Input placeholder={preset.name} />
             </Form.Item>
 
+            <Form.Item
+              name="display_name"
+              label={t("models.displayNameLabel")}
+              extra={t("models.displayNameHint", { name: preset.name })}
+            >
+              <Input placeholder={preset.name} maxLength={100} allowClear />
+            </Form.Item>
+
             <Form.Item name="kind" label={t("models.kindLabel")}>
               <Input disabled style={{ color: "var(--fn-text-secondary)" }} />
             </Form.Item>
@@ -369,7 +420,11 @@ export function PresetProviderModal({
             <Form.Item
               name="base_url"
               label="Base URL"
-              extra={t("models.baseUrlExtra")}
+              extra={
+                isMagpie
+                  ? t("models.magpieAddressHint")
+                  : t("models.baseUrlExtra")
+              }
             >
               <Input placeholder={preset.base_url || "https://..."} />
             </Form.Item>
@@ -377,6 +432,11 @@ export function PresetProviderModal({
             <Form.Item
               name="api_key"
               label="API Key"
+              extra={
+                isMagpie && !isMagpieDefaultBaseUrl(baseUrlValue)
+                  ? t("models.magpieRemoteKey")
+                  : undefined
+              }
               rules={[
                 {
                   required: true,

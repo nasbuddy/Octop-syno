@@ -164,3 +164,44 @@ export function sortTodoItems(items: TodoListItem[]): TodoListItem[] {
     a.id.localeCompare(b.id, undefined, { numeric: true, sensitivity: "base" }),
   );
 }
+
+export interface TodoPlanMessageSource extends WriteTodosMessageSource {
+  role?: string;
+  /** Optimistic mid-turn steer: it does not start a new turn. */
+  steerPending?: boolean;
+  /** Accepted steers continue the same turn even after history reload. */
+  steer?: boolean;
+}
+
+export interface LatestTodoPlan {
+  items: TodoListItem[];
+  /** No new user turn started after this plan. */
+  inLatestTurn: boolean;
+}
+
+function startsTurn(msg: TodoPlanMessageSource): boolean {
+  return msg.role === "user" && !msg.steerPending && !msg.steer;
+}
+
+/**
+ * The session's most recent plan: every `write_todos` call in the turn that
+ * holds the last such call, merged by id.
+ */
+export function latestTodoPlan(
+  messages: readonly TodoPlanMessageSource[],
+): LatestTodoPlan | null {
+  let last = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (isWriteTodosToolName(messages[i].toolData?.name)) {
+      last = i;
+      break;
+    }
+  }
+  if (last < 0) return null;
+  let start = last;
+  while (start > 0 && !startsTurn(messages[start - 1])) start -= 1;
+  const items = collectWriteTodosFromMessages(messages.slice(start, last + 1));
+  if (items.length === 0) return null;
+  const inLatestTurn = !messages.slice(last + 1).some(startsTurn);
+  return { items, inLatestTurn };
+}

@@ -32,11 +32,13 @@ def make_manager(tmp_path):
     agent = SimpleNamespace(_memory_runtime=SimpleNamespace(memory=memory))
     registry = AgentManager.__new__(AgentManager)
     registry._active_invocations = {}
+    registry._archive_tasks = {}
     registry._invocation_waiters = {}
     registry._history_backfills = {}
     registry._reclaim_pending = set()
     registry._reclaim_holds = {}
     registry._reclaim_task = None
+    registry._reclaim_sweep_task = None
     registry._reclaim_wake = None
     registry.get_agent = lambda _: agent
     registry.memory_slim = MemorySlimCoordinator(registry)

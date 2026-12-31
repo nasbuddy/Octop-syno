@@ -7,7 +7,7 @@ import logging
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
-from octop.infra.auth.tokens import sign_token
+from octop.infra.auth.tokens import PURPOSE_ACCESS, sign_token
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -47,6 +47,7 @@ async def dsm_session(request: Request) -> DsmSessionResponse:
         sub=user.id,
         uname=user.username,
         role=user.role,
+        purpose=PURPOSE_ACCESS,
         ttl_seconds=server.services.config.access_token_ttl_seconds,
         dsm_session=request.state.dsm_session,
     )
