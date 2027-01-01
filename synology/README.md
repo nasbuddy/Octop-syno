@@ -14,7 +14,7 @@
 
 `0008` 修订为 x86 套件锁定 NumPy 2.3.5 的官方 SSE3 wheel，保留 OpenBLAS 与动态 SIMD 分派。NumPy 2.4 起的官方 x86 wheel 要求 x86-64-v2，不能覆盖缺少 SSE4.2 的 Cedarview；`0007` 的 x86 包存在这一限制。ARM64 继续使用 `uv.lock` 中的 NumPy。构建检查实际 CPU baseline 及所有已安装依赖的有效 NumPy 版本约束，避免未来上游提高最低版本后静默不兼容。
 
-HTTPS 客户端默认使用包内 certifi 信任根，不依赖 NAS 系统证书包；已有 `SSL_CERT_FILE` 覆盖值继续保留。两个架构的产物均为第三方测试包，Linux 运行库验证与 NAS 实机验收分别记录。
+HTTPS 客户端默认使用包内 certifi 信任根，不依赖 NAS 系统证书包；已有 `SSL_CERT_FILE` 覆盖值继续保留。两个架构均为第三方套件，Linux 运行库验证与 NAS 实机验收分别记录。
 
 套件同时安装锁文件中的 `tzdata`，在系统没有标准 IANA 时区目录时提供回退数据；时区设置仍沿用 `config.json` 的 `default_timezone`。
 
@@ -74,9 +74,9 @@ bash synology/build-spk.sh aarch64
 
 每个架构的 CPython 展开目录、依赖缓存和打包暂存目录保存在 `octop-synology-build-x86_64`、`octop-synology-build-aarch64` 两个 Docker 卷中，以保留 Linux 的大小写和符号链接语义。依赖使用复制模式安装，随后只修补套件内的 ELF 文件，保持缓存中的原始 wheel 内容。
 
-当前构建版本为 `1.0.3-0013 Beta`，产物为 `dist/Octop-synology-x86_64-1.0.3-0013.spk` 和 `dist/Octop-synology-aarch64-1.0.3-0013.spk`，均附 `.sha256` 文件。运行库清单记录在包内 `runtime-compatibility.json`。
+当前构建版本为 `1.0.3-0017` 正式版，产物为 `dist/Octop-synology-x86_64-1.0.3-0017.spk` 和 `dist/Octop-synology-aarch64-1.0.3-0017.spk`，均附 `.sha256` 文件。运行库清单记录在包内 `runtime-compatibility.json`。
 
-DSM 的 `version` 各段只能包含数字，因此构建将源码版本中的 `aN`、`bN`、`rcN` 后缀移除，并用 `beta="yes"` 标记预发布。Python wheel 版本保持原样。`SPK_BUILD` 是脚本内的包修订号，每次发布都必须递增，包括 beta、rc 和正式版；例如下一包至少为 `1.0.3-0014`，未来 `1.0.3` 正式版必须使用比此前所有测试包更大的修订号，不能继续使用 `0013` 或更早修订号。参见 [DSM 版本字段](https://help.synology.com/developer-guide/synology_package/INFO_necessary_fields.html)与 [beta 标记](https://help.synology.com/developer-guide/synology_package/INFO_optional_fields.html)。
+DSM 的 `version` 各段只能包含数字，因此构建将源码版本中的 `aN`、`bN`、`rcN` 后缀移除。Python wheel 版本保持原样。脚本默认构建正式包，测试包需在构建容器内设置 `SPK_BETA=yes`。`SPK_BUILD` 是脚本内的包修订号，每次发布都必须递增，包括 beta、rc 和正式版。参见 [DSM 版本字段](https://help.synology.com/developer-guide/synology_package/INFO_necessary_fields.html)与 [beta 标记](https://help.synology.com/developer-guide/synology_package/INFO_optional_fields.html)。
 
 Beta 包同时提供 `report_url`，供 spkrepo v0.9.0 正确识别测试版。使用该版本套件源发布时，测试构建保持未激活，通过源站网页提供手动下载；[该服务不会向 DSM 7 订阅返回 Beta 包](https://github.com/SynoCommunity/spkrepo/blob/02d47df2a622ee92b112e2576f77d20e190e3f12/spkrepo/views/nas.py#L357-L361)。正式版生成时不写入 `report_url`。
 
@@ -133,6 +133,8 @@ sudo tail -n 100 /var/packages/Octop/var/octop-service.log
 
 `1.0.3-0013 Beta` 补齐笔记创建、编辑、移入回收站和恢复，以及套件目录、兼容性和依赖查询、安装、升级与进度查询。启动、停止和新建下载继续使用已有操作。写入默认先预览，执行需连接器写入权限；笔记冲突检查和套件签名检查保持启用。特殊安装向导和宿主套件自身升级仍需在 DSM 套件中心完成。上述业务写入尚未完成 NAS 实机验收。
 
-技能共用原生 NAS MCP 的 10 个工具，实际能力仍取决于当前账号权限、已安装套件与接口版本。Calendar 附只读请求参考，写入参数需按实际版本核实；没有可靠参数时只提供草稿或方案，不报告为已执行。应用内部业务读写尚未逐项实机验收。
+`1.0.3-0017` 同步 Octop 1.0.3 正式版。群晖管家支持查询、新建和修改 Synology Calendar 日程，修改前校验 `dav_etag`，写入后回读验证。创建 Note Station 笔记时可直接指定标签。聊天历史保留 `client_pending_id`，便于客户端核对发送结果。
+
+技能共用原生 NAS MCP 的 10 个工具，实际能力取决于当前账号权限、已安装套件与接口版本。新版笔记和日历写入尚未完成 NAS 实机验收。
 
 升级继续保留已有专家工作区，不覆盖用户修改或自动重建专家；新建群晖管家使用新版模板。当前验收账号已有的群晖管家已通过应用技能接口追加并启用上述 9 个技能，未改动原有对话和定时任务。

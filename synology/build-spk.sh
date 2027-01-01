@@ -33,7 +33,7 @@ if [[ "${1:-}" != --inside ]]; then
     (
         cd "$REPO_ROOT/dashboard"
         npm ci --replace-registry-host=never
-        VITE_DSM_AUTH=1 BASE_URL= npm run build -- \
+        VITE_DSM_AUTH=1 BASE_URL= NODE_OPTIONS="--max-old-space-size=4096" npm run build -- \
             --base=/octop/ --outDir ../build/synology/dashboard --emptyOutDir
     )
     for target in "${TARGETS[@]}"; do
@@ -75,7 +75,7 @@ bash desktop/portable/bootstrap-runtime.sh "$PORTABLE"
 source desktop/portable/_common.sh
 UPSTREAM_VERSION="$(octop_version)"
 # Increase for every published SPK, including prereleases and final releases.
-SPK_BUILD=0016
+SPK_BUILD=0017
 SPK_METADATA="$(spk_version_metadata "$UPSTREAM_VERSION" "$SPK_BUILD")"
 read -r VERSION BETA <<<"$SPK_METADATA"
 # Stable DSM 7 Package Center releases omit beta="yes" and report_url so DSM 7 clients receive updates.
@@ -132,7 +132,7 @@ beta="$BETA"
 displayname="Octop-syno"
 description="Octop-syno is the native Synology package for Octop. It runs on DSM without Docker and supports multiple users and AI agents, with chat, expert collaboration, and scheduled tasks. Connect using the NAS Manager client. The built-in Synology NAS expert helps manage your NAS within your current DSM account permissions."
 description_chs="Octop-syno 是 Octop 的群晖原生套件，可直接部署在 DSM 上，无需 Docker。支持多用户和多智能体，提供 AI 对话、专家协作和定时任务。套件适配群晖助手，可通过 NAS 管家客户端连接使用。内置「群晖管家」AI 专家，可按当前 DSM 账号权限协助管理 NAS。"
-changelog="1. 官方 AI 接入。新增官方 AI 默认对话模型与整机共享 Token 额度（初始 500,000 Token），无需自配模型密钥即可在 NAS 管家客户端直接对话，同时保留原有私有模型、历史会话和工具审批。 2. 群晖接入。沿用当前 DSM 登录状态和账号权限，支持从 NAS 管家客户端连接 Octop。 3. 群晖管家。内置 10 项技能，覆盖系统巡检、笔记、日历、文件、下载、套件、照片、音乐、容器和虚拟机。 4. 笔记、下载与套件管理。支持笔记创建编辑恢复、下载任务与套件安装更新管理。"
+changelog="1. 同步 Octop 1.0.3 正式版。 2. 群晖管家支持查询、新建和修改日程，修改前检查日程是否已被他人更新。 3. 创建笔记时可直接添加标签，支持修改笔记标题、正文和标签。 4. 聊天历史保留客户端发送标识，便于客户端确认消息发送结果。"
 arch="$ARCHS"
 os_min_ver="7.0-41890"
 maintainer="nasbuddy"
