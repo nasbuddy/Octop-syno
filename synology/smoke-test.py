@@ -174,7 +174,8 @@ def main() -> None:
             control("status")
             with urllib.request.urlopen("http://127.0.0.1:8089/api/health") as reply:
                 health = json.load(reply)
-                assert health["ok"] and health["db"] and health["users_loaded"] == 0
+                assert health["ok"] is True and health["db"] is True
+                assert isinstance(health["started_at"], int) and "users_loaded" not in health
             login = urllib.request.Request(
                 "http://127.0.0.1:8089/api/auth/login",
                 data=json.dumps({"username": "admin", "password": "unused"}).encode(),

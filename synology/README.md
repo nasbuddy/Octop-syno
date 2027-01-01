@@ -109,7 +109,7 @@ curl --fail http://127.0.0.1:8089/api/health
 sudo tail -n 100 /var/packages/Octop/var/octop-service.log
 ```
 
-启动后健康接口应返回 `"ok": true`、`"db": true`；首次 DSM 登录前用户数可为零。旧版日志可能含设置口令，分享前需脱敏。时区沿用 `config.json` 的 `default_timezone`，其他设置见[配置参考](../docs/configuration.md)。
+启动后健康接口应返回 `"ok": true`、`"db": true` 和启动时间戳 `started_at`。公开健康接口不返回用户数。旧版日志可能含设置口令，分享前需脱敏。时区沿用 `config.json` 的 `default_timezone`，其他设置见[配置参考](../docs/configuration.md)。
 
 升级保留 DSM 持久化 `var` 目录；卸载前仍必须备份，不依赖卸载后的数据保留。回退旧版本需同时恢复匹配的数据备份，不能假定旧版兼容已迁移数据库。停止时发送 SIGTERM 并最多等待 60 秒，不直接强杀正在写数据库的进程。
 
